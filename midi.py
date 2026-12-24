@@ -228,7 +228,7 @@ class Bridge:
         self.hue = {}                 # per-channel hue (continuous colour)
         self.sat = {}                 # per-channel saturation
         self.cc_msb = {}              # high-res CC: chan -> {base-cc -> last MSB value}
-        self.fx = {}                  # per-channel WLED effect {fx,sx,ix,pal}
+        self.fx = {}                  # per-channel WLED effect {fx,sx,ix}
         self.beat = {}                # per-channel beat-mode on/off
         self.bri = {}                 # per-channel set brightness (for beat pulse + settle)
         self.voices = {}              # MPE mode: member-channel -> voice {lamp,base,hue,sat}
@@ -262,10 +262,10 @@ class Bridge:
         self.active_look[chan] = note
 
     def _effect_cmd(self, chan):
-        f = self.fx.setdefault(chan, {"fx": 1, "sx": 128, "ix": 128, "pal": 0})
+        f = self.fx.setdefault(chan, {"fx": 1, "sx": 128, "ix": 128})
         if f["fx"] == 0:               # entering the effect look needs a visible effect
             f["fx"] = 1
-        return '{"fx":%d,"sx":%d,"ix":%d,"pal":%d}' % (f["fx"], f["sx"], f["ix"], f["pal"])
+        return '{"fx":%d,"sx":%d,"ix":%d}' % (f["fx"], f["sx"], f["ix"])
 
     def on_note(self, note, vel, chan, target):
         if vel <= 0:                   # note-on only
@@ -316,14 +316,13 @@ class Bridge:
             r, g, b = colorsys.hsv_to_rgb(self.hue.get(chan, 0.0), self.sat.get(chan, 1.0), 1.0)
             send('{"col":[%d,%d,%d]}' % (round(r*255), round(g*255), round(b*255)), target)
         elif kind in ("fx", "sx", "ix", "pal"):
-            fx = self.fx.setdefault(chan, {"fx": 0, "sx": 128, "ix": 128, "pal": 0})
-            if kind == "fx":
-                fx["fx"] = round(f * (FALLBACK_FXCOUNT - 1))
-            elif kind == "pal":
-                fx["pal"] = round(f * (FALLBACK_PALCOUNT - 1))
-            else:
-                fx[kind] = round(f * 255)
-            send('{"fx":%d,"sx":%d,"ix":%d,"pal":%d}' % (fx["fx"], fx["sx"], fx["ix"], fx["pal"]), target)
+            # Only this parameter goes out (SPEC §5): the others may have been changed since,
+            # by a preset, a look or another app. They are kept for the effect look (note 68).
+            top = {"fx": FALLBACK_FXCOUNT - 1, "pal": FALLBACK_PALCOUNT - 1}.get(kind, 255)
+            v = round(f * top)
+            if kind != "pal":
+                self.fx.setdefault(chan, {"fx": 0, "sx": 128, "ix": 128})[kind] = v
+            send('{"%s":%d}' % (kind, v), target)
 
     def on_cc(self, num, val, target, chan):
         hr = self.cfg.get("highres_cc")
