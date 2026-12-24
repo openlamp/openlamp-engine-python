@@ -26,6 +26,7 @@ def _load(name):
     bundle, where these ship as data files next to the executable)."""
     base = getattr(sys, "_MEIPASS", HERE)          # PyInstaller unpacks bundled files here
     spec = importlib.util.spec_from_file_location(name, os.path.join(base, name + ".py"))
+    assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

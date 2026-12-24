@@ -41,7 +41,7 @@ def local_subnets():
             nets.append(p)
     return nets
 
-_swept = set()   # subnets already scanned this run — 2 lamps don't rescan twice
+_swept: "set[str]" = set()   # subnets already scanned this run — 2 lamps don't rescan twice
 _sweep_lock = threading.Lock()  # 2 fallback threads: one scans, the other waits
 
 def find_ip_by_mac(mac, subnet):

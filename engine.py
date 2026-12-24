@@ -25,6 +25,7 @@ import sys, os, json, time, threading, queue, importlib.util, socket
 import subprocess
 import urllib.request, urllib.parse
 import http.server
+from typing import Any
 import tinytuya
 
 if getattr(sys, "frozen", False):
@@ -63,6 +64,8 @@ def log(*a):
                 f.write(time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a) + "\n")
         except Exception:
             pass
+
+spec: Any    # a module loaded by path: importlib's "maybe None" doesn't apply to a file we ship
 
 # lamp.py provides COLORS, PALIERS, scale, cur_bri_pct, local_subnets, find_ip_any_subnet
 spec = importlib.util.spec_from_file_location("lamp", os.path.join(LAMPS_DIR, "lamp.py"))
@@ -136,7 +139,7 @@ def rejoin_stage_wifi(cfg):
         log("rejoin Wi-Fi failed:", e)
         return False
 
-_deauth_last = {}
+_deauth_last: dict[str, float] = {}
 def mango_deauth(mac, cfg):
     """Anti-zombie level 1: disassociates the lamp from Wi-Fi via SSH OpenWrt on
     the router (GL.iNet). It re-associates and its IP stack restarts — the
@@ -170,7 +173,12 @@ def mango_deauth(mac, cfg):
         return False
 
 class BaseLamp(threading.Thread):
-    """Common base: command queue + life loop. Subclasses: _connect/_exec/_heartbeat."""
+    """Common base: command queue + life loop. Subclasses: _connect/_exec/_heartbeat/_status."""
+    c: dict[str, Any]                       # this lamp's part of the config
+    q: "queue.Queue[Any]"                   # commands, run in order by run()
+    dev: Any                                # Tuya: the tinytuya device, None when disconnected
+    _want_rgb: Any                          # Tuya: the colour to verify, None when there is none
+
     def __init__(self, conf, state):
         super().__init__(daemon=True)
         self.c = conf; self.state = state
@@ -202,6 +210,16 @@ class BaseLamp(threading.Thread):
     def _post_exec_verify(self):
         pass                                   # TuyaLamp override: colour verify
 
+    # ----- what a driver provides; any exception means "connection lost" -----
+    def _connect(self) -> bool:
+        raise NotImplementedError
+    def _exec(self, cmd: Any) -> None:         # a command string or a WLED state patch
+        raise NotImplementedError
+    def _heartbeat(self) -> None:              # is the lamp still there?
+        raise NotImplementedError
+    def _status(self) -> dict[str, Any]:       # its raw state, read from the lamp
+        raise NotImplementedError
+
     def _greet(self):
         """Rainbow welcome sweep (Benoit 2026-07-04): a clearly visible ~2.7 s pass
         through the whole hue wheel, fired on connect / power-on before the sync
@@ -221,7 +239,8 @@ class BaseLamp(threading.Thread):
         return True
 
     @property
-    def name(self): return self.c.get("name", "?")
+    def name(self) -> str:  # type: ignore[override]   # Thread.name can be set, not this one
+        return self.c.get("name", "?")
 
     def run(self):
         backoff = 3
@@ -539,7 +558,7 @@ class TuyaLamp(BaseLamp):
         d = self.dev
         d.set_socketTimeout(0.7)               # lightning re-read, not 3 s
         try:
-            dps = {}
+            dps: dict[str, Any] = {}
             empty = 0
             for _ in range(5):
                 st = d.status()
@@ -641,7 +660,7 @@ class TuyaLamp(BaseLamp):
         # persistent socket + nowait sends = the acks pile up in the buffer.
         # We drain EVERYTHING (old packets contain STALE states) and keep the
         # merge — the last packet read reflects the current state.
-        dps = {}
+        dps: dict[str, Any] = {}
         empty = 0
         for _ in range(8):
             st = self.dev.status()
@@ -1188,6 +1207,7 @@ class LocalApi(threading.Thread):
                 self._reply({"success": bool(ok)})       # same response as WLED
 
             def do_GET(self):
+                body: dict[str, Any]
                 u = urllib.parse.urlparse(self.path)
                 q = urllib.parse.parse_qs(u.query)
                 if u.path == "/json/state":
@@ -1231,7 +1251,7 @@ class LocalApi(threading.Thread):
                     if q.get("full"):
                         # PHYSICAL re-read via the persistent connections (FIFO, so
                         # after the pending commands) — debug + tests
-                        holder = {}; evs = []
+                        holder: dict[str, Any] = {}; evs = []
                         for l in plugin.lamps:
                             ev = threading.Event(); evs.append(ev)
                             l.q.put(("__status__", holder, ev))
@@ -1548,7 +1568,7 @@ class Engine:
                 # AFTER the in-flight commands (a running fade, etc.)
                 name = cmd.split(":", 2)[2]
                 tgts = self.targets(settings)
-                holder = {}; evs = []
+                holder: dict[str, Any] = {}; evs = []
                 for l in tgts:
                     ev = threading.Event(); evs.append(ev)
                     l.q.put(("__snap__", holder, ev))
