@@ -220,6 +220,7 @@ class WledStateReflector:
 class Bridge:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.listening = False        # is there a MIDI port? (cf start_bridge)
         self.fb = Feedback(None)      # replaced in main() when "feedback" is enabled
         self.active_look = {}         # per-channel currently-shown look note (for exclusive LED)
         self.clock_ticks = 0
@@ -621,23 +622,38 @@ class Bridge:
             self.on_program(msg[1], target)
 
 
+def open_port(device, name):
+    """Create the virtual port `name`. Windows can't: connect to an existing port of that name
+    instead (loopMIDI makes one). Returns False, and says what to do, when there is none."""
+    try:
+        device.open_virtual_port(name)
+        return True
+    except NotImplementedError:
+        for i, port in enumerate(device.get_ports()):
+            if port.rstrip("0123456789").strip() == name:        # Windows adds a number
+                device.open_port(i)
+                return True
+        print("  ! no MIDI port '%s': create it with loopMIDI, then start again" % name)
+        return False
+
+
 def start_bridge(cfg):
     """Open the virtual MIDI port(s) and wire dispatch — NON-blocking. Returns
     (bridge, midi_in, midi_out). Used by main() and by the packaged desktop app
     (app.py) so the bridge can run alongside the in-process engine."""
     br = Bridge(cfg)
     midi_in = rtmidi.MidiIn()
-    midi_in.open_virtual_port(cfg["port_name"])
+    br.listening = open_port(midi_in, cfg["port_name"])
     midi_in.ignore_types(timing=False)                # keep MIDI clock (0xF8)
 
     midi_out = None
     fw = cfg.get("feedback_wled", {})
     if cfg.get("feedback") or fw.get("host"):          # open the feedback port if either wants it
         midi_out = rtmidi.MidiOut()
-        midi_out.open_virtual_port(cfg.get("feedback_port", "OpenLamp Feedback"))
-        br.fb = Feedback(midi_out)
-        print("  feedback: MIDI OUT '%s' open (state reflected in OpenLamp MIDI language)."
-              % cfg.get("feedback_port", "OpenLamp Feedback"))
+        if open_port(midi_out, cfg.get("feedback_port", "OpenLamp Feedback")):
+            br.fb = Feedback(midi_out)
+            print("  feedback: MIDI OUT '%s' open (state reflected in OpenLamp MIDI language)."
+                  % cfg.get("feedback_port", "OpenLamp Feedback"))
 
     if fw.get("host"):                                 # real-state reflection from a WLED device
         reflector = WledStateReflector(br.fb, fw.get("channel", 1))
@@ -701,6 +717,8 @@ def start_bridge(cfg):
 def main():
     cfg = load_cfg()
     br, midi_in, midi_out = start_bridge(cfg)
+    if not br.listening:
+        raise SystemExit(1)                           # open_port has said why
     print("OpenLamp MIDI (openlamp-spec-midi %s) — virtual port '%s' open."
           % (SPEC_VERSION, cfg["port_name"]))
     print("Route your DAW/controller MIDI to it. Ctrl-C to quit.")
