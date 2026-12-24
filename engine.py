@@ -203,8 +203,8 @@ class BaseLamp(threading.Thread):
 
     def _greet(self):
         """Rainbow welcome sweep (Benoit 2026-07-04): a clearly visible ~2.7 s pass
-        through the whole hue wheel, fired on connect / power-on before the sync
-        state. BEST-EFFORT and cosmetic: if a step glitches (flaky radio) we abandon
+        through the whole hue wheel, fired on the first connection before the sync
+        state, and not on a reconnection. BEST-EFFORT and cosmetic: if a step glitches (flaky radio) we abandon
         the sweep silently and let sync take over — the greeting must never trigger a
         reconnect loop on a fragile lamp. Returns True if the full sweep completed."""
         import colorsys
@@ -261,8 +261,9 @@ class BaseLamp(threading.Thread):
                     greet = eng.cfg.get("greet", True) if eng else True
                     if getattr(self, "_greet_fails", 0) >= 3:
                         greet = False
-                    if getattr(self, "eph", False) and getattr(self, "_greeted", False):
-                        greet = False          # ephemeral: a single greeting per startup
+                    if getattr(self, "_greeted", False):
+                        greet = False          # once per start: it holds up the queue for 3 s,
+                                               # so a radio glitch in a show would delay a blackout
                     self._greeted = True
                     st = eng.sync_patch(self) if eng else None
                     prev = self.tracked_state()
