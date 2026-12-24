@@ -5,7 +5,8 @@
 # The CLI (lamp.py) and the MIDI overlay then drive the lamps through the daemon.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PY=/Library/Frameworks/Python.framework/Versions/3.11/bin/python3
+PY="${OPENLAMP_PYTHON:-/Library/Frameworks/Python.framework/Versions/3.11/bin/python3}"
+[ -x "$PY" ] || PY=python3
 osascript -e 'tell application "Elgato Stream Deck" to quit' 2>/dev/null || true
 # wait for port 8377 to be free
 i=0; while "$PY" - <<'PYCHK' 2>/dev/null && [ $i -lt 15 ]; do sleep 2; i=$((i+1)); done

@@ -19,7 +19,7 @@ dispatch so a frontend can refresh whatever it displays. No other engine code
 touches a frontend.
 
 Config: tuya-lamps.json (shared source of truth with every frontend).
-Log: ~/Library/Logs/ElgatoStreamDeck/com.openlamp.lamps.log
+Log: see _default_log() (with Stream Deck: its log folder, ~/Library/Logs/ElgatoStreamDeck)
 """
 import sys, os, json, time, threading, queue, importlib.util, socket
 import subprocess
@@ -50,14 +50,45 @@ PRESET_LABEL = os.environ.get("OPENLAMP_PRESET_LABEL", "OpenLamp %d")
 
 
 CONFIG = os.path.join(LAMPS_DIR, "tuya-lamps.json")
-LOGFILE = os.path.expanduser("~/Library/Logs/ElgatoStreamDeck/com.openlamp.lamps.log")
+
+def _default_log():
+    """With the other Stream Deck logs where that app is installed, else in the usual place
+    for this system."""
+    deck = os.path.expanduser("~/Library/Logs/ElgatoStreamDeck")
+    if os.path.isdir(deck):
+        return os.path.join(deck, "com.openlamp.lamps.log")
+    if sys.platform == "darwin":
+        folder = os.path.expanduser("~/Library/Logs")
+    elif os.name == "nt":
+        folder = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        folder = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(folder, "openlamp", "engine.log")
+
+LOGFILE = _default_log()
 
 API_PORT = 8377   # local API (127.0.0.1 only) — see LocalApi
 
+def api_in_use():
+    """Is another engine already serving the local API? Two hosts would fight for the lamps."""
+    try:
+        socket.create_connection(("127.0.0.1", API_PORT), 1).close()
+        return True
+    except OSError:
+        return False
+
 _log_lock = threading.Lock()
+LOG_MAX = 5_000_000                            # bytes; the previous part is kept as engine.log.1
+
 def log(*a):
     with _log_lock:
         try:
+            os.makedirs(os.path.dirname(LOGFILE), exist_ok=True)
+            try:
+                if os.path.getsize(LOGFILE) > LOG_MAX:
+                    os.replace(LOGFILE, LOGFILE + ".1")
+            except OSError:
+                pass                           # no log yet, or it is open elsewhere (Windows)
             with open(LOGFILE, "a") as f:
                 f.write(time.strftime("%H:%M:%S ") + " ".join(str(x) for x in a) + "\n")
         except Exception:
@@ -97,8 +128,8 @@ def _maybe_enable_driver_debug(cfg):
     if not (cfg or {}).get("debug"):
         return
     import logging
-    dbg = os.path.expanduser(
-        "~/Library/Logs/ElgatoStreamDeck/com.openlamp.lamps-debug.log")
+    dbg = "-debug".join(os.path.splitext(LOGFILE))
+    os.makedirs(os.path.dirname(dbg), exist_ok=True)
     logging.basicConfig(filename=dbg, level=logging.DEBUG,
                         format="%(asctime)s %(name)s %(message)s")
     tinytuya.set_debug(True)
@@ -736,6 +767,9 @@ class TuyaLamp(BaseLamp):
             self._colour(r, g, b); return
         log(self.name, "command unknown:", cmd)
 
+# Lamps are on the local network: never through the proxy this computer may be set up with.
+_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 class WledLamp(BaseLamp):
     """Lamps/strips on WLED firmware (ESP8266/ESP32), local JSON HTTP API.
 
@@ -773,7 +807,7 @@ class WledLamp(BaseLamp):
         last = None
         for attempt in (1, 2):                 # 1 retry: covers an isolated Wi-Fi timeout
             try:
-                raw = urllib.request.urlopen(req, timeout=3).read()
+                raw = _http.open(req, timeout=3).read()
                 return json.loads(raw) if verify and raw else None
             except Exception as e:
                 last = e
@@ -783,7 +817,7 @@ class WledLamp(BaseLamp):
     def _connect(self):
         # WLED "connection" = simple HTTP sanity-check (no session to open).
         try:
-            info = json.loads(urllib.request.urlopen(
+            info = json.loads(_http.open(
                 self._url("/json/info"), timeout=3).read())
             self.ok = True
             log(self.name, "(WLED) OK @", self.c["host"],
@@ -802,7 +836,7 @@ class WledLamp(BaseLamp):
         urllib.request.urlopen(self._url("/json/info"), timeout=3).read()
 
     def _status(self):
-        return json.loads(urllib.request.urlopen(
+        return json.loads(_http.open(
             self._url("/json/state"), timeout=3).read())
 
     def _read_into_tracked(self, st):
@@ -941,7 +975,7 @@ class WledLamp(BaseLamp):
         if cmd == "wled:psave:new" or cmd.startswith("wled:psave:new:"):   # save to the 1st free slot
             used = set()
             try:
-                pr = json.loads(urllib.request.urlopen(self._url("/presets.json"), timeout=3).read())
+                pr = json.loads(_http.open(self._url("/presets.json"), timeout=3).read())
                 used = {int(k) for k in pr if str(k).isdigit() and int(k) > 0}
             except Exception:
                 pass
@@ -1270,12 +1304,16 @@ class Engine:
         self._beat_proc = None   # beatsync subprocess handle (see _start_beat)
         self._cur_fx = 0         # effect currently running (0 = none), read by frontends
         self.on_change = None    # frontend hook, called ~1.5 s after a dispatch
+        self._change = threading.Event()         # a dispatch the hook hasn't been told about
+        import atexit
+        atexit.register(self._stop_beat)         # else it survives, and drives the next engine
         self._dirty = False
         self._lamps_lock = threading.Lock()   # discovery mutates self.lamps off-thread
         self._start_lamps()
         LocalApi(self).start()   # entry point CLI / MIDI / Bome / other frontends
         threading.Thread(target=self._saver, daemon=True).start()
         threading.Thread(target=self._wifi_keepalive, daemon=True).start()
+        threading.Thread(target=self._notifier, daemon=True).start()
         # network (broadcast) discovery enabled by default -> no mandatory manual
         # config: the network's WLED lamps are added automatically at startup.
         self.discover = self.cfg.get("discover", True)
@@ -1466,7 +1504,8 @@ class Engine:
         return None
 
     def _beat_running(self):
-        return self._beat_proc is not None and self._beat_proc.poll() is None
+        p = self._beat_proc                      # (another thread may set it to None meanwhile)
+        return p is not None and p.poll() is None
 
     def _start_beat(self, spec, settings):
         """spec = "toggle" | "on" | "<source>[:action[:colors[:sub]]]" (grammar aligned
@@ -1510,6 +1549,19 @@ class Engine:
             except Exception:
                 p.kill()
             log("beat: off")
+
+    def _notifier(self):
+        # one thread and one call per 1.5 s at most, however fast a fader moves; the last
+        # change always gets its own call
+        while True:
+            self._change.wait(); self._change.clear()
+            time.sleep(1.5)
+            cb = self.on_change
+            try:
+                if cb:
+                    cb()
+            except Exception as e:
+                log("on_change failed:", e)
 
     def targets(self, settings):
         """Targeted lamps. settings.lamps = lamp OR GROUP names; empty = all.
@@ -1602,9 +1654,8 @@ class Engine:
             l.q.put(cmd)
         # frontend hook (e.g. refresh the Status keys) ~1.5 s later, the time for
         # the queued commands to run. Only engine -> frontend link.
-        cb = self.on_change
-        if cb:
-            threading.Timer(1.5, cb).start()
+        if self.on_change:
+            self._change.set()
         # NO save_config here: writing to Google Drive (File Provider) can block
         # for several seconds -> off the critical path of the key press.
         # The _saver thread persists in the background (every 2 s if modified).
