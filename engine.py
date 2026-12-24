@@ -179,6 +179,7 @@ class BaseLamp(threading.Thread):
         self.rgb = (0, 100, 200)        # last RGB sent — used for tt/blackout/snapshot
         self.pal = None                 # last palette the USER chose (None/0 = Default -> effects
                                         # auto-boost to a vivid palette so they're visible)
+        self._blacked = False           # still in the dark of the last blackout
         self.saved = None               # state saved by blackout (restore replays it)
         self._next_tt = None            # one-shot per-command fade (WLED x100 ms units) set by
                                         # "tt1:N" (a per-button fondu), else None = use config default
@@ -265,18 +266,21 @@ class BaseLamp(threading.Thread):
                         greet = False          # ephemeral: a single greeting per startup
                     self._greeted = True
                     st = eng.sync_patch(self) if eng else None
-                    prev = self.tracked_state()
+                    prev = self.snapshot_state() if greet and not st else None
                     if greet:
+                        blacked = self._blacked
                         done = self._greet()
                         log(self.name, "rainbow welcome sweep" if done
                             else "rainbow welcome sweep (partial — flaky radio)")
                     if st:
                         self._exec(st)
                         log(self.name, "synced on connect")
-                    elif greet and prev.get("on", True):
-                        # no sync: give the lamp back its pre-greeting state
-                        self._exec({"on": True, "col": prev["rgb"],
-                                    "bri": round(prev["bri"] * 2.55)})
+                    elif prev:
+                        # no sync: give the lamp back its pre-greeting state, white channel
+                        # included — and switch it off again if it was off
+                        self._exec(dict(self.snapshot_patch(dict(prev, on=True)),
+                                        on=prev.get("on", True)))
+                        self._blacked = blacked    # the sweep is no reason to forget the look
                 except Exception as e:
                     # greeting/sync half-applied = mongrel state (e.g. stays full
                     # white) -> force a clean reconnect rather than leave it
@@ -617,6 +621,8 @@ class TuyaLamp(BaseLamp):
                       colourtemp=max(0, min(1000, round(st["cct"] / 255 * 1000))))
             self.is_on = True; return
         rgb = tuple(st["col"][:3]) if st.get("col") else None
+        if rgb == (0, 0, 0) and any(st["col"][3:]):
+            rgb = (255, 255, 255)                          # white channel only -> plain white here
         bri = st.get("bri")
         pct = max(1, min(100, round(bri / 2.55))) if bri is not None else None
         if rgb or pct is not None:
@@ -654,21 +660,21 @@ class TuyaLamp(BaseLamp):
         return dps
 
     def _exec(self, cmd):
+        if self.is_on and getattr(self, "_under_flash", None) is None:
+            self._blacked = False              # something else than a flash has lit it since the blackout
         d, COLORS, PALIERS = self.dev, lamp_mod.COLORS, lamp_mod.PALIERS
         if isinstance(cmd, dict):                          # v2 syntax: WLED state patch
             self._apply(cmd); return
         if cmd == "blackout":                              # black + remembers the prior state
-            self.saved = self.tracked_state()
+            if not (self._blacked and self.saved):         # pressed twice: keep the first memory
+                self.saved = self.tracked_state(); self._blacked = True
             self._dps(switch=False); self.is_on = False; return
         if cmd == "restore":                               # replays the pre-blackout state (once)
             if not self.saved:                             # nothing pending -> no-op (was replaying a stale look)
                 return
-            s = self.saved; self.saved = None              # consume it: a stray 2nd restore does nothing
-            if s.get("on", True):
-                self.bri = s.get("bri", self.bri)
-                self.rgb = tuple(s.get("rgb", self.rgb))
-                r, g, b = lamp_mod.scale(self.rgb, self.bri)
-                self._colour(r, g, b)
+            if self.saved.get("on", True):
+                self._apply(self.snapshot_patch(self.saved))
+            self.saved = None                              # only now: a failed send is retried whole
             return
         if cmd in ("solide", "solid"):                     # no WLED effects on Tuya: the engine already
             return                                         # stopped its cycle/flash anim before dispatch
@@ -756,6 +762,21 @@ class WledLamp(BaseLamp):
     hostname (e.g. "wled-abc123.local"). Options: "segment": N (strip zone),
     "transition": N (fade x100 ms per command)."""
 
+    @property
+    def rgb(self):
+        return self._rgbw[:3]
+
+    @rgb.setter
+    def rgb(self, colour):
+        # RGBW bulbs: the 4th value is the dedicated white. A colour given without it
+        # clears the white, exactly as WLED does; readers of .rgb still get 3 values.
+        # (WLED also takes [] = as it is, and [kelvin]: not colours we can track.)
+        if len(colour) > 2:
+            self._rgbw = (tuple(colour) + (0,))[:4]
+
+    def tracked_state(self):
+        return dict(super().tracked_state(), col=list(self._rgbw))
+
     def _url(self, path):
         return "http://%s%s" % (self.c["host"], path)
 
@@ -813,9 +834,20 @@ class WledLamp(BaseLamp):
             self.is_on = bool(st["on"])
         if "bri" in st:
             self.bri = max(1, min(100, round(st["bri"] / 2.55)))
-        segs = st.get("seg") or []
-        if segs and segs[0].get("col"):
-            self.rgb = tuple(segs[0]["col"][0][:3])
+        seg = self._own_seg(st)
+        if seg.get("col"):
+            self.rgb = seg["col"][0]
+
+    def _own_seg(self, st):
+        # the zone this lamp drives (config "segment": N), else the first one
+        segs = st.get("seg") or [{}]
+        return next((s for s in segs if s.get("id") == self.c.get("segment")), segs[0])
+
+    def _patch_col(self, st):
+        # the colour a patch gives this lamp: in a native "seg" of its zone, or flat
+        segs, zone = st.get("seg") or [], self.c.get("segment", 0)
+        return next((s["col"][0] for s in ([segs] if isinstance(segs, dict) else segs)
+                     if s.get("id", zone) == zone and s.get("col")), st.get("col"))
 
     def snapshot_state(self):
         # WLED tells the truth: we photograph the FULL PHYSICAL state (RGBW colour
@@ -825,7 +857,10 @@ class WledLamp(BaseLamp):
             st = self._status()
         except Exception:
             return self.tracked_state()          # network blip: fall back on engine tracking
-        seg = (st.get("seg") or [{}])[0]
+        return self._photo(st)
+
+    def _photo(self, st):
+        seg = self._own_seg(st)
         col = (seg.get("col") or [[0, 0, 0, 0]])[0]
         return {"on": bool(st.get("on", True)),
                 "bri": max(1, min(100, round(st.get("bri", 128) / 2.55))),
@@ -882,22 +917,29 @@ class WledLamp(BaseLamp):
             self.bri = max(1, min(100, round(st["bri"] / 2.55)))
 
     def _exec(self, cmd):
+        if self.is_on and getattr(self, "_under_flash", None) is None:
+            self._blacked = False              # something else than a flash has lit it since the blackout
         COLORS, PALIERS = lamp_mod.COLORS, lamp_mod.PALIERS
         if isinstance(cmd, dict):                          # v2 syntax: WLED state patch
-            self._apply(cmd); return
+            self._apply(cmd)
+            col = self._patch_col(cmd)
+            if isinstance(col, (list, tuple)):
+                self.rgb = col                             # with its white channel, if any
+            return
         if cmd == "blackout":
-            self.saved = self.tracked_state()
-            self._post({"on": False}); self.is_on = False; return
+            first = not (self._blacked and self.saved)     # pressed twice: keep the first memory
+            if first:                                      # before sending: the reply may get lost
+                self.saved = self.tracked_state(); self._blacked = True
+            st = self._post({"on": False}, verify=True)    # the reply still describes the look
+            if first and isinstance(st, dict):
+                self.saved = dict(self._photo(st), on=self.is_on)
+            self.is_on = False; return
         if cmd == "restore":
             if not self.saved:                             # nothing pending -> no-op (was replaying a stale look)
                 return
-            s = self.saved; self.saved = None              # consume it: a stray 2nd restore does nothing
-            if s.get("on", True):
-                self.bri = s.get("bri", self.bri)
-                self.rgb = tuple(s.get("rgb", self.rgb))
-                self._post(self._payload({"on": True, "bri": round(self.bri * 2.55),
-                            "seg": [self._seg({"col": [list(self.rgb)]})]}))
-                self.is_on = True
+            if self.saved.get("on", True):
+                self._exec(self.snapshot_patch(self.saved))
+            self.saved = None                              # only now: a failed send is retried whole
             return
         if cmd == "off":
             self._post(self._payload({"on": False})); self.is_on = False; return
@@ -910,7 +952,7 @@ class WledLamp(BaseLamp):
             # fx:0 = solid. No col/bri in the payload, so the current colour stays put —
             # this is the "back to a plain fixed colour" button (Benoit 2026-07-14).
             self._post(self._payload({"seg": [self._seg({"fx": 0})]}))
-            self.is_on = True; return
+            return                                         # (an off lamp stays off)
         if cmd.startswith("set:"):                         # advanced: colour + brightness
             _, cname, pct = cmd.split(":")
             r, g, b = COLORS.get(cname, COLORS["bleu"])
@@ -968,7 +1010,7 @@ class WledLamp(BaseLamp):
         if cmd.startswith("sbri:"):                        # SEGMENT brightness (vs bri: = global master)
             pct = max(1, min(100, int(cmd.split(":")[1])))
             self._post(self._payload({"seg": [self._seg({"bri": round(pct * 2.55)})]}))
-            self.is_on = True; return
+            return
         if cmd.startswith(("sx:", "ix:")):                 # EFFECT speed / intensity (0-100, ~ scroll, r random)
             key, v = cmd.split(":", 1)
             if v == "r":
@@ -1003,6 +1045,7 @@ class WledLamp(BaseLamp):
                 seg["cct"] = max(0, min(255, round(int(parts[2]) * 2.55)))
             self._post(self._payload({"on": True, "bri": round(pct * 2.55),
                         "seg": [self._seg(seg)]}))
+            self.rgb = (0, 0, 0, 255)
             self.bri = pct; self.is_on = True; return
         if cmd.startswith("cct:"):                          # white temperature (0=warm..100=cool)
             v = cmd.split(":", 1)[1]
@@ -1016,6 +1059,7 @@ class WledLamp(BaseLamp):
             w = round(self.bri * 2.55)
             self._post(self._payload({"seg": [self._seg({"col": [[r, g, b, w]],
                         "cct": round(pct * 2.55), "fx": 0})]}))
+            self.rgb = (r, g, b, w)
             return
         if cmd.startswith("pal:"):                          # WLED palette (71 available, combines with effects)
             v = cmd.split(":", 1)[1]
@@ -1023,7 +1067,7 @@ class WledLamp(BaseLamp):
             if isinstance(pal, int):
                 self.pal = pal                              # remember the user's palette (0 = Default)
             self._post(self._payload({"seg": [self._seg({"pal": pal})]}))
-            self.is_on = True; return
+            return
         # ---- extended WLED /json/state coverage (2026-07-11): the remaining native
         #      fields, so every WLED capability has a friendly command (not just the
         #      raw {json} OLS key). See PROTOCOL.md coverage table. ----
@@ -1032,7 +1076,7 @@ class WledLamp(BaseLamp):
             h = v.lstrip("#")
             return [int(h[i:i + 2], 16) for i in (0, 2, 4)] if len(h) == 6 else None
         def _seg_now():                                     # current segment (for toggles)
-            try: return (self._status().get("seg") or [{}])[0]
+            try: return self._own_seg(self._status())
             except Exception: return {}
         def _bool(v, cur):
             return (not cur) if v in ("toggle", "t", "") else v in ("on", "1", "true")
@@ -1040,7 +1084,7 @@ class WledLamp(BaseLamp):
             idx = 1 if cmd[3] == "2" else 2
             rgb = _rgb(cmd.split(":", 1)[1])
             if rgb:
-                col = [list(self.rgb), [0, 0, 0], [0, 0, 0]]
+                col = [list(self._rgbw), [0, 0, 0], [0, 0, 0]]
                 col[idx] = rgb
                 self._post(self._payload({"on": True, "seg": [self._seg({"col": col})]}))
                 self.is_on = True
@@ -1366,7 +1410,10 @@ class Engine:
         others = [l for l in self.lamps if l is not lamp and l.ok]
         if others:
             o = others[0]
-            return {"on": o.is_on, "col": list(o.rgb), "bri": round(o.bri * 2.55)}
+            # (its look, not the flash or the pulse that hides it: nothing would undo that here)
+            seen = getattr(o, "_under_flash", None) or o.tracked_state()
+            return {"on": seen["on"], "col": seen.get("col") or seen["rgb"],
+                    "bri": round(seen["bri"] * 2.55)}
         st = sync.get("state")
         return dict(st) if isinstance(st, dict) else None
 
