@@ -180,6 +180,7 @@ class BaseLamp(threading.Thread):
         self.pal = None                 # last palette the USER chose (None/0 = Default -> effects
                                         # auto-boost to a vivid palette so they're visible)
         self.saved = None               # state saved by blackout (restore replays it)
+        self._under_flash = None        # look hidden by a running flash (cf _do)
         self._next_tt = None            # one-shot per-command fade (WLED x100 ms units) set by
                                         # "tt1:N" (a per-button fondu), else None = use config default
 
@@ -197,6 +198,45 @@ class BaseLamp(threading.Thread):
         if not s.get("on", True):
             return {"on": False}
         return {"on": True, "col": s.get("rgb"), "bri": round(s.get("bri", 60) * 2.55)}
+
+    def _do(self, cmd):
+        """_exec, plus the flash/tempo overlay. ("flash", patch) remembers the look beneath it,
+        read HERE so that it includes every command queued before; ("unflash",) gives it
+        back. Any other command also ends the flash, and applies to the look beneath.
+        Both edges come with "tt":0: a fade (WLED: 0.7 s by default) would blur the pulse."""
+        look = self._under_flash
+        if isinstance(cmd, tuple) and cmd[0] == "flash":
+            if look is None:                   # flash upon flash: keep the first look
+                look = self._under_flash = dict(self.tracked_state(), painted=False)
+            if "col" in cmd[1]:                # (a tempo leaves the colour alone)
+                look["painted"] = True
+            self._exec(cmd[1]); return
+        if look is not None:
+            back = {"bri": round(look["bri"] * 2.55)}
+            if look["painted"]:
+                back["col"] = look.get("col") or look["rgb"]
+                if "cct" in look:              # a lamp that tracks a white mode
+                    back["cct"] = look["cct"]
+            # A plain patch over a lit look: one send instead of two. (The flash has lit the
+            # lamp: "on" goes without saying. "bri":0 = off, the look keeps its brightness.)
+            if look["on"] and isinstance(cmd, dict) and cmd.get("bri") != 0 and \
+                    {"on", "bri", "col", "cct", "fx", "sx", "ix", "pal", "tt"} >= cmd.keys() and \
+                    not any(isinstance(v, str) for v in cmd.values()):
+                if "col" in cmd:
+                    back.pop("cct", None)
+                self._exec({**back, **cmd})
+                self._under_flash = None       # only now: a failed send is retried whole
+                return
+            if cmd == ("unflash",):
+                back["tt"] = 0
+            tt, self._next_tt = self._next_tt, None        # a one-shot fade belongs to cmd
+            try:
+                self._exec(dict(back, on=look["on"]))
+            finally:
+                self._next_tt = tt
+            self._under_flash = None
+        if not isinstance(cmd, tuple):
+            self._exec(cmd)
 
     def _post_exec_verify(self):
         pass                                   # TuyaLamp override: colour verify
@@ -313,6 +353,10 @@ class BaseLamp(threading.Thread):
                 continue
             if isinstance(cmd, tuple) and cmd and cmd[0] == "__snap__":
                 _, holder, ev = cmd                        # photo AFTER the queue (FIFO)
+                try:
+                    self._do(("unflash",))                 # of the look, not of a flash over it
+                except Exception as e:
+                    log(self.name, "error before a snapshot:", e)
                 holder[self.name] = self.snapshot_state()  # driver-specific (WLED = full state)
                 ev.set()
                 continue
@@ -327,16 +371,19 @@ class BaseLamp(threading.Thread):
                     self._next_tt = None
                 continue
             try:
-                self._exec(cmd)
+                self._do(cmd)
                 self._post_exec_verify()
             except Exception as e:
                 self._last_err_ts = time.time()
                 log(self.name, "error:", e, "-> reconnect + retry")
                 self.ok = False
                 try:
-                    if self._connect():
-                        self._exec(cmd)
+                    if not self._connect():
+                        raise RuntimeError("no answer")
+                    self._do(cmd)
                 except Exception as e2:
+                    if self._under_flash is not None:
+                        self.q.put(("unflash",))           # not to stay in the flash once back
                     log(self.name, "retry failed:", e2); self.ok = False
 
 # =====================================================================================
@@ -1257,6 +1304,29 @@ class LocalApi(threading.Thread):
             log("local API unavailable (port %d):" % API_PORT, e)
 
 
+class _Anim(threading.Event):
+    """A running animation and the lamps still in it. A lamp leaves when it gets another
+    command; once the last one has left the event is set and the worker stops."""
+    def __init__(self, lamps):
+        super().__init__()
+        self.lamps = list(lamps)
+        self._lamps_lock = threading.Lock()
+
+    def send(self, cmd, pulse=False):
+        """pulse=True: a lamp that is late (slow, offline) skips it, rather than replaying
+        minutes of rhythm once it is back."""
+        with self._lamps_lock:             # a lamp that has left gets nothing more
+            for l in self.lamps:
+                if not pulse or l.q.qsize() < 4:
+                    l.q.put(cmd)
+
+    def leave(self, lamp):
+        with self._lamps_lock:
+            self.lamps = [l for l in self.lamps if l.name != lamp.name]
+            if not self.lamps:
+                self.set()
+
+
 class Engine:
     """OpenLamp engine host: owns the lamps (persistent connections), the dispatcher,
     groups, snapshots, animations, sync and the local API. Frontend-agnostic — the
@@ -1266,7 +1336,8 @@ class Engine:
         _maybe_enable_driver_debug(self.cfg)
         self.state = self.cfg.setdefault("state", {"color": "bleu"})
         self.lamps = []
-        self.anims = {}          # lamp -> stop Event for the current animation
+        self.anims = {}          # lamp name -> its current _Anim
+        self._anims_lock = threading.RLock()
         self._beat_proc = None   # beatsync subprocess handle (see _start_beat)
         self._cur_fx = 0         # effect currently running (0 = none), read by frontends
         self.on_change = None    # frontend hook, called ~1.5 s after a dispatch
@@ -1375,17 +1446,23 @@ class Engine:
 
     # ----- engine animations (cycle / flash / tempo) -----
     def _stop_anims(self, tgts):
-        for l in tgts:
-            ev = self.anims.pop(l.name, None)
-            if ev:
-                ev.set()
+        with self._anims_lock:
+            for l in tgts:
+                anim = self.anims.pop(l.name, None)
+                if isinstance(anim, _Anim):
+                    anim.leave(l)              # the other lamps carry on
+                elif anim:
+                    anim.set()                 # an Event put there by the host
 
     def _start_anim(self, tgts, worker):
-        self._stop_anims(tgts)
-        ev = threading.Event()
-        for l in tgts:
-            self.anims[l.name] = ev
-        threading.Thread(target=worker, args=(ev,), daemon=True).start()
+        if not tgts:
+            return                             # nobody would ever stop it
+        anim = _Anim(tgts)
+        with self._anims_lock:                 # two starts at once: only the last one runs
+            self._stop_anims(tgts)
+            for l in tgts:
+                self.anims[l.name] = anim
+        threading.Thread(target=worker, args=(anim,), daemon=True).start()
 
     def _anim_cmd(self, cmd, settings):
         """cycle:c1,c2[,..][@ms] | flash:couleur[@ms] | tempo:bpm | animstop.
@@ -1393,7 +1470,10 @@ class Engine:
         ~4 acked commands/s (measured 2026-07-03)."""
         tgts = self.targets(settings)
         if cmd == "animstop":
-            self._stop_anims(tgts); return True
+            self._stop_anims(tgts)
+            for l in tgts:
+                l.q.put(("unflash",))                      # flash and tempo: back to the look beneath
+            return True
         if cmd.startswith("cycle:"):
             cols, _, ms = cmd[6:].partition("@")
             colors = [c for c in cols.split(",") if c in lamp_mod.COLORS] or ["jaune", "bleu"]
@@ -1402,8 +1482,7 @@ class Engine:
                 i = 0
                 while not (ev.wait(interval) if i else False):
                     col = lamp_mod.COLORS[colors[i % len(colors)]]
-                    for l in tgts:
-                        l.q.put({"col": list(col)})
+                    ev.send({"col": list(col)})
                     i += 1
             self._start_anim(tgts, worker)
             return bool(tgts) and all(l.ok for l in tgts)
@@ -1411,29 +1490,22 @@ class Engine:
             cname, _, ms = cmd[6:].partition("@")
             dur = max(0.15, int(ms or 300) / 1000)
             col = list(lamp_mod.COLORS.get(cname, (255, 255, 255)))
-            saved = {l.name: l.tracked_state() for l in tgts}
             def worker(ev):
-                for l in tgts:
-                    l.q.put({"col": col, "bri": 255})
-                if ev.wait(dur):
-                    return
-                for l in tgts:                             # back to the previous state
-                    s = saved[l.name]
-                    l.q.put({"on": True, "col": s["rgb"], "bri": round(s["bri"] * 2.55)}
-                            if s["on"] else {"on": False})
+                ev.send(("flash", {"col": col, "bri": 255, "tt": 0}))
+                ev.wait(dur)
+                ev.send(("unflash",))                      # back to the look beneath (cf _do)
             self._start_anim(tgts, worker)
             return bool(tgts) and all(l.ok for l in tgts)
         if cmd.startswith("tempo:"):
             bpm = max(20, min(120, int(cmd.split(":")[1] or 100)))
             beat = 60.0 / bpm
             def worker(ev):
-                while True:
-                    for l in tgts:
-                        l.q.put({"bri": 255})              # pulse on the beat
+                ev.send(("unflash",))                      # don't pulse the colour of a flash
+                while True:                                # over the look, like a flash (cf _do)
+                    ev.send(("flash", {"bri": 255, "tt": 0}), pulse=True)     # on the beat
                     if ev.wait(beat * 0.3):
                         return
-                    for l in tgts:
-                        l.q.put({"bri": 50})
+                    ev.send(("flash", {"bri": 50, "tt": 0}), pulse=True)
                     if ev.wait(beat * 0.7):
                         return
             self._start_anim(tgts, worker)
@@ -1568,6 +1640,7 @@ class Engine:
             for l in tgts:
                 s = snap.get(l.name)
                 if not s:
+                    l.q.put(("unflash",))                   # it has left its flash all the same
                     continue
                 patch = l.snapshot_patch(s)                 # driver-specific (WLED restores RGBW+cct+fx+pal)
                 if patch:
