@@ -1191,10 +1191,14 @@ class LocalApi(threading.Thread):
                 q = urllib.parse.parse_qs(u.query)
                 if u.path == "/json/state":
                     # WLED-style aggregated state + per-lamp detail as an extension
-                    first = plugin.lamps[0] if plugin.lamps else None
-                    body = {"on": any(l.is_on for l in plugin.lamps),
-                            "bri": round((first.bri if first else 60) * 2.55),
-                            "lamps": {l.name: l.tracked_state() for l in plugin.lamps}}
+                    # (?lamps= as for POST: only these lamps or groups)
+                    lamps = plugin.targets({"lamps": [s for s in q.get("lamps", [""])[0].split(",") if s]})
+                    first = next((l for l in lamps if l.ok), lamps[0] if lamps else None)
+                    # (the brightness of the look: a flash or a tempo pulse may hide it)
+                    hidden = getattr(first, "_under_flash", None) or {}
+                    body = {"on": any(l.is_on for l in lamps),
+                            "bri": round(hidden.get("bri", first.bri if first else 60) * 2.55),
+                            "lamps": {l.name: l.tracked_state() for l in lamps}}
                     self._reply(body); return
                 if u.path == "/cmd" and q.get("c"):
                     cmd = q["c"][0]
