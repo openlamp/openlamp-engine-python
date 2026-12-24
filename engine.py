@@ -90,6 +90,19 @@ def save_config(cfg):
 
 SYNTAX_VERSION = "2.0"
 
+# What a malformed command raises while it is parsed ("bri:abc", {"col": 5}). The drivers
+# raise RuntimeError/OSError when the LAMP fails: only those deserve a reconnect, which
+# replays the rainbow greeting in the middle of a show.
+BAD_COMMAND = (ValueError, TypeError, KeyError, IndexError, AttributeError)
+
+# The commands, besides the colours and the brightness presets of lamp.py (cf Engine.knows).
+WORDS = frozenset(("on", "off", "toggle", "blackout", "restore", "solid", "solide", "random",
+                   "animstop", "beat"))
+PREFIXES = ("beat:", "snap:", "cycle:", "flash:", "tempo:", "bri:", "sbri:", "set:", "white:", "cct:", "pal:", "col2:", "col3:", "scene:", "preset:",
+            "mode:", "wled:", "nl:", "countdown:", "tt:", "tt1:", "transition:", "sx:", "ix:", "c1:",
+            "c2:", "c3:", "o1:", "o2:", "o3:", "rev", "mirror", "freeze", "segpow:", "si:", "lor:",
+            "mainseg:", "syncgroup:")
+
 def _maybe_enable_driver_debug(cfg):
     """Opt-in deep instrumentation ("debug": true in the config): tinytuya
     protocol dump (packets, retries, 3.5 negotiation) to a dedicated log
@@ -329,6 +342,8 @@ class BaseLamp(threading.Thread):
             try:
                 self._exec(cmd)
                 self._post_exec_verify()
+            except BAD_COMMAND as e:
+                log(self.name, "invalid command:", cmd, "-", e)
             except Exception as e:
                 self._last_err_ts = time.time()
                 log(self.name, "error:", e, "-> reconnect + retry")
@@ -498,7 +513,10 @@ class TuyaLamp(BaseLamp):
                 out[dp] = v
         if out:
             t0 = time.monotonic()
-            r = d.set_multiple_values(out, nowait=False)
+            try:
+                r = d.set_multiple_values(out, nowait=False)
+            except BAD_COMMAND as e:           # an undecodable reply, not a bad command
+                raise RuntimeError("set_multiple_values: %r" % e) from e
             ms = (time.monotonic() - t0) * 1000
             # timing ALWAYS logged (Benoit instrumentation 2026-07-04): makes
             # visible the L1/L2 radio asymmetry and the real cost of each ack
@@ -1112,6 +1130,7 @@ class WledLamp(BaseLamp):
             self.bri = pct
             self._post(self._payload({"on": True, "bri": round(pct * 2.55)}))
             self.is_on = True; return
+        log(self.name, "command unknown:", cmd)
 
 def make_lamp(conf, state):
     return WledLamp(conf, state) if conf.get("type") == "wled" else TuyaLamp(conf, state)
@@ -1175,10 +1194,11 @@ class LocalApi(threading.Thread):
                 u = urllib.parse.urlparse(self.path)
                 if u.path != "/json/state":
                     self.send_response(404); self.end_headers(); return
-                n = int(self.headers.get("Content-Length") or 0)
                 try:
-                    st = json.loads(self.rfile.read(n)) if n else {}
-                    assert isinstance(st, dict)
+                    n = int(self.headers.get("Content-Length") or 0)
+                    st = json.loads(self.rfile.read(n) if n > 0 else b"{}")
+                    if n < 0 or not isinstance(st, dict):
+                        raise ValueError("not a state patch")
                 except Exception:
                     self._reply({"error": 9}, 400); return
                 q = urllib.parse.parse_qs(u.query)
@@ -1205,6 +1225,8 @@ class LocalApi(threading.Thread):
                         ",".join(l.name for l in plugin.targets(settings)) or "-")
                     body = {"ok": ok, "cmd": cmd,
                             "targets": [l.name for l in plugin.targets(settings)]}
+                    if not plugin.knows(cmd) and not cmd.startswith("{"):
+                        body["error"] = "unknown command: " + cmd
                 elif u.path == "/syntax":
                     # public contract of the v2 syntax (cf SYNTAXE-MOTEUR.md)
                     body = {"version": SYNTAX_VERSION,
@@ -1585,7 +1607,10 @@ class Engine:
             self._stop_beat()
         if isinstance(cmd, str) and \
            (cmd == "animstop" or cmd.startswith(("cycle:", "flash:", "tempo:"))):
-            return self._anim_cmd(cmd, settings)
+            try:
+                return self._anim_cmd(cmd, settings)
+            except ValueError as e:                        # "tempo:abc", "cycle:rouge@x"
+                log("invalid command:", cmd, "-", e); return False
         tgts = self.targets(settings)
         self._stop_anims(tgts)     # any normal command cuts the current animation
         if isinstance(cmd, str):
@@ -1609,7 +1634,13 @@ class Engine:
         # for several seconds -> off the critical path of the key press.
         # The _saver thread persists in the background (every 2 s if modified).
         self._dirty = True
-        return bool(tgts) and all(l.ok for l in tgts)
+        return bool(tgts) and all(l.ok for l in tgts) and self.knows(cmd)
+
+    def knows(self, cmd):
+        """False for a word nobody understands ("rougge"). It is sent to the lamps all the same,
+        for a host with drivers of its own: only the answer changes, and it can override this."""
+        return not isinstance(cmd, str) or cmd in WORDS or cmd in lamp_mod.COLORS or \
+            cmd in lamp_mod.PALIERS or cmd.startswith(PREFIXES)
 
     def _saver(self):
         while True:
