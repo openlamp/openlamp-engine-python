@@ -3,7 +3,7 @@ name: Publish to PyPI
 # Trusted Publishing (OIDC) — no API token / secret stored in the repo.
 # Fires when you publish a GitHub Release. One-time PyPI setup is documented in
 # README.md ("Publishing to PyPI (maintainer)"): add a Trusted Publisher on
-# pypi.org pointing at openlamp/engine + this workflow + the "pypi" environment.
+# pypi.org pointing at openlamp/openlamp-engine-python + this workflow + the "pypi" environment.
 
 on:
   release:
