@@ -22,7 +22,7 @@ Config: tuya-lamps.json (shared source of truth with every frontend).
 Log: ~/Library/Logs/ElgatoStreamDeck/com.openlamp.lamps.log
 """
 import sys, os, json, time, threading, queue, importlib.util, socket
-import subprocess
+import atexit, errno, shutil, subprocess, tempfile
 import urllib.request, urllib.parse
 import http.server
 import tinytuya
@@ -83,10 +83,39 @@ def allow_resweep():
 _cfg_lock = threading.Lock()
 def load_config():
     with _cfg_lock:
-        return json.load(open(CONFIG))
+        try:
+            with open(CONFIG, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {"lamps": []}               # first run: discovery finds the WLED lamps
+_file_is_ours = False                          # written by this process (cf _save_if_changed)
 def save_config(cfg):
+    """Replace the file in one step: it holds the lamps' local keys, so an error or a
+    crash half-way must leave the previous version whole, never a truncated one."""
+    global _file_is_ours
+    text = json.dumps(cfg, indent=2)
     with _cfg_lock:
-        json.dump(cfg, open(CONFIG, "w"), indent=2)
+        path = os.path.realpath(CONFIG)        # a symlink to a synced folder stays one
+        try:
+            _replace_file(path, text)
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY, errno.EXDEV):
+                raise
+            with open(path, "w", encoding="utf-8") as f:       # only the file is ours to write: a
+                f.write(text)                                  # read-only folder, a file mounted alone
+        _file_is_ours = True
+def _replace_file(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="tuya-lamps.json.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush(); os.fsync(f.fileno())
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 SYNTAX_VERSION = "2.0"
 
@@ -1262,9 +1291,11 @@ class Engine:
     groups, snapshots, animations, sync and the local API. Frontend-agnostic — the
     only upward link is the on_change hook (see module docstring)."""
     def __init__(self):
+        self._no_file = not os.path.exists(CONFIG)
         self.cfg = load_config()
         _maybe_enable_driver_debug(self.cfg)
         self.state = self.cfg.setdefault("state", {"color": "bleu"})
+        self._saved = json.dumps(self.cfg)      # what the file already says (cf _save_if_changed)
         self.lamps = []
         self.anims = {}          # lamp -> stop Event for the current animation
         self._beat_proc = None   # beatsync subprocess handle (see _start_beat)
@@ -1347,7 +1378,7 @@ class Engine:
     def _start_lamps(self):
         for l in self.lamps:
             l.stop = True; l.q.put(None)
-        self.lamps = [make_lamp(c, self.state) for c in self.cfg["lamps"]]
+        self.lamps = [make_lamp(c, self.state) for c in self.cfg.get("lamps") or []]
         for l in self.lamps:
             l.engine = self              # for synchronisation on connect
             l.start()
@@ -1611,12 +1642,40 @@ class Engine:
         self._dirty = True
         return bool(tgts) and all(l.ok for l in tgts)
 
+    def _save_if_changed(self):
+        # every command marks the config dirty, few change it: without this check the file
+        # was rewritten (and re-synced to the cloud) every 2 s for as long as lamps moved.
+        now = json.dumps(self.cfg)
+        if now == self._saved:
+            return
+        if self._no_file and not _file_is_ours and os.path.exists(CONFIG):
+            # we started without a file and one has appeared (slow cloud folder, new setup):
+            # it has the user's lamps and keys, ours does not
+            log("config: a file appeared since startup, not overwritten — restart to use it")
+            self._saved = now
+            return
+        save_config(self.cfg)
+        self._saved = now
+
+    def _save_last(self):
+        if self._dirty or _cfg_lock.locked():  # changed in the last two seconds, or being written
+            try:
+                self._save_if_changed()
+            except Exception as e:
+                log("config save failed:", e)
+
     def _saver(self):
+        atexit.register(self._save_last)
+        failed = None
         while True:
             time.sleep(2)
             if self._dirty:
                 self._dirty = False
                 try:
-                    save_config(self.cfg)
+                    self._save_if_changed()
+                    failed = None
                 except Exception as e:
-                    log("config save failed:", e)
+                    self._dirty = True         # try again, the change is not on disk
+                    if failed != str(e):       # said once, not every 2 s
+                        failed = str(e)
+                        log("config save failed:", e)
