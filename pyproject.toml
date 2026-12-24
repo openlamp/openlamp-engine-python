@@ -38,3 +38,8 @@ lamp = "lamp:main"
 # the plugin/daemon but are not part of this pip package (they couple to a local
 # file layout — packaging them cleanly is a separate follow-up).
 py-modules = ["lamp"]
+
+[tool.mypy]
+files = ["app.py", "bin/lamp-bench.py", "daemon.py", "engine.py", "lamp.py", "midi.py"]
+check_untyped_defs = true
+ignore_missing_imports = true      # tinytuya, rtmidi, pystray... have no type information

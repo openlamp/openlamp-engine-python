@@ -61,7 +61,7 @@ def info(host):
 def latency(host, n):
     # POST {"v":true}: WLED returns the full state and changes NOTHING — a real write
     # round-trip with no visible flicker. Measures what a key press actually costs.
-    ms = []
+    ms: "list[float | None]" = []
     for _ in range(n):
         t = time.perf_counter()
         try:
