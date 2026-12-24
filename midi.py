@@ -52,7 +52,7 @@ In-process dispatch (skipping loopback HTTP) is another future optimisation.
 Run:  python3 midi.py            (Ctrl-C to quit)
 Config: midi-mapping.json (auto-written next to this file; remappable).
 """
-import json, os, time, colorsys, threading, urllib.request, urllib.parse
+import copy, json, os, re, time, colorsys, threading, urllib.error, urllib.request, urllib.parse
 import rtmidi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -158,21 +158,70 @@ DEFAULT = {
 }
 
 
+# Sections of settings: a file that gives only some of them keeps the defaults for the rest.
+# The other objects (channels, looks, util...) are maps the user owns: theirs replaces ours.
+SECTIONS = ("feedback_wled", "strip", "mpe")
+
+
 def load_cfg():
-    if os.path.exists(CONFIG):
-        c = dict(DEFAULT); c.update(json.load(open(CONFIG))); return c
-    json.dump(DEFAULT, open(CONFIG, "w"), indent=2)
-    return dict(DEFAULT)
+    cfg: dict = copy.deepcopy(DEFAULT)
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            user = json.load(f)
+        if not isinstance(user, dict):
+            raise ValueError("expected a JSON object")
+    except FileNotFoundError:
+        try:
+            with open(CONFIG, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT, f, indent=2)
+        except OSError as e:                      # read-only folder: the file is only a convenience
+            print("  ! default mapping not written:", e)
+        return cfg
+    except (OSError, ValueError) as e:            # left as it is, for the user to correct
+        print("  ! %s ignored, using the default mapping: %s" % (CONFIG, e))
+        return cfg
+    for k in SECTIONS:
+        if isinstance(user.get(k), dict):
+            # (no "posfn" in a strip = "interpolate", spec §13. The defaults are a keymap: their
+            # calibration, "firstnote" included, means nothing to the other position functions.)
+            other = k == "strip" and user[k].get("posfn", "interpolate") != "keymap"
+            user[k] = {**cfg[k], **({"posfn": "interpolate", "firstnote": 0} if other else {}), **user[k]}
+    cfg.update(user)
+    for part, key in ((cfg, "channels"), (cfg, "lamps"), (cfg["mpe"], "voices")):
+        if isinstance(part, dict) and key in part:
+            part[key] = _plain(part[key])
+    return cfg
+
+
+def _plain(names):
+    """Names encoded by hand ("Desk%20Lamp"), as they had to be before, in plain text."""
+    if isinstance(names, dict):
+        return {chan: _plain(name) for chan, name in names.items()}
+    if isinstance(names, list):
+        return [_plain(name) for name in names]
+    encoded = isinstance(names, str) and re.search("%[0-9A-Fa-f]{2}", names)
+    return urllib.parse.unquote_plus(names) if encoded else names
+
+
+# The engine is on this machine: never go through a system or environment proxy.
+_local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_unknown: "set[str]" = set()                                  # targets already reported as unknown
 
 
 def send(cmd, lamps):
-    q = urllib.parse.quote(cmd)
-    if lamps:
-        q += "&lamps=" + ",".join(lamps)
+    q = urllib.parse.urlencode({"c": cmd, "lamps": ",".join(lamps)} if lamps else {"c": cmd})
     try:
-        urllib.request.urlopen(API + "/cmd?c=" + q, timeout=3).read()
+        with _local.open(API + "/cmd?" + q, timeout=3) as r:
+            reply = json.load(r)
+    except urllib.error.HTTPError as e:
+        print("  ! engine refused %s: %s" % (cmd, e))
     except Exception as e:
         print("  ! engine API unreachable (is the daemon running?):", e)
+    else:
+        name = ",".join(lamps)
+        if name and not reply.get("targets", True) and name not in _unknown:
+            _unknown.add(name)                    # once: a fader would repeat it
+            print("  ! no lamp or group named %s (see \"channels\" in %s)" % (name, CONFIG))
 
 
 class Feedback:
