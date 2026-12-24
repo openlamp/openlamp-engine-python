@@ -183,6 +183,10 @@ class BaseLamp(threading.Thread):
         self._next_tt = None            # one-shot per-command fade (WLED x100 ms units) set by
                                         # "tt1:N" (a per-button fondu), else None = use config default
 
+    HEARTBEAT = 9                       # seconds without a command before each _heartbeat
+    _settled = False                    # greeting and sync over: its state is worth copying
+    _unread = False                     # it was sent a preset, and what is in it is not known yet
+
     def tracked_state(self):
         # photo of the engine-side tracked state (snapshots, blackout/restore)
         return {"on": self.is_on, "bri": self.bri, "rgb": list(self.rgb)}
@@ -226,6 +230,7 @@ class BaseLamp(threading.Thread):
         backoff = 3
         while not self.stop:
             if not self.ok:
+                self._settled = False
                 try:
                     ok = self._connect()
                 except Exception as e:
@@ -288,9 +293,10 @@ class BaseLamp(threading.Thread):
                     continue
                 else:
                     self._greet_fails = 0
+                    self._settled = True
             backoff = 3
             try:
-                cmd = self.q.get(timeout=9)
+                cmd = self.q.get(timeout=min(1, self.HEARTBEAT) if self._unread else self.HEARTBEAT)
             except queue.Empty:
                 try:
                     self._heartbeat()
@@ -767,6 +773,8 @@ class WledLamp(BaseLamp):
         body = dict(payload)
         if verify:
             body["v"] = True
+        if "ps" in body or "playlist" in body:
+            self._unread = True                # WLED loads it after the reply: read soon
         req = urllib.request.Request(
             self._url("/json/state"), data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"}, method="POST")
@@ -799,7 +807,17 @@ class WledLamp(BaseLamp):
             return False
 
     def _heartbeat(self):
-        urllib.request.urlopen(self._url("/json/info"), timeout=3).read()
+        # Also the moment to notice what was changed elsewhere (WLED app, wall remote...):
+        # toggle, blackout, the Status keys and the sync all rely on the tracked state.
+        try:
+            st = self._status()
+        except Exception:
+            time.sleep(1)                      # one lost answer is not a lost lamp: a reconnect
+            st = self._status()                # would replay the greeting in the middle of a show
+        self._unread = False
+        eng = getattr(self, "engine", None)
+        if not (eng and eng._beat_running()):  # beatsync drives the lamp: that's its pulse, not a look
+            self._read_into_tracked(st)
 
     def _status(self):
         return json.loads(urllib.request.urlopen(
@@ -1363,7 +1381,8 @@ class Engine:
         sync = (self.cfg.get("sync") or {})
         if not sync.get("enabled"):
             return None
-        others = [l for l in self.lamps if l is not lamp and l.ok]
+        # (_settled: a lamp in its rainbow greeting, or not read yet, is no reference)
+        others = [l for l in self.lamps if l is not lamp and l.ok and l._settled]
         if others:
             o = others[0]
             return {"on": o.is_on, "col": list(o.rgb), "bri": round(o.bri * 2.55)}
