@@ -867,18 +867,31 @@ class WledLamp(BaseLamp):
             if k in st: seg[k] = st[k]
         if st.get("col"):
             seg["col"] = [list(st["col"][:4])]     # RGBW: keeps the dedicated white W channel if provided
+        # native WLED segments pass through: strip mode lights single LEDs with seg[].i.
+        # The flat keys above are shorthand for seg[0], so both forms can be mixed.
+        native = st.get("seg") or []
+        segs = [dict(s) for s in ([native] if isinstance(native, dict) else native)]
         if seg:
-            p["seg"] = [self._seg(seg)]
+            segs[:1] = [{**seg, **(segs[0] if segs else {})}]
+        if segs:
+            p["seg"] = [s if "id" in s else self._seg(s) for s in segs]
         if not p:
             return
+        # a toggle or a step ("on":"t", "bri":"~10"): only the lamp knows the result -> read it back
+        if isinstance(st.get("on"), str) or isinstance(st.get("bri"), str):
+            self._read_into_tracked(self._post(self._payload(p), verify=True))
+            return
         self._post(self._payload(p))
-        if "on" in st and st["on"] != "t":
+        # same rule as WLED: a colour or an effect alone does not switch an off lamp on
+        if "on" in st:
             self.is_on = bool(st["on"])
-        elif seg or "bri" in st:
-            self.is_on = True
-        if st.get("col"):
-            self.rgb = tuple(st["col"][:3])
-        if "bri" in st:
+        elif "bri" in st:
+            self.is_on = st["bri"] > 0
+        zone = self.c.get("segment", 0)            # what goes to another zone is not this lamp's
+        col = next((s["col"][0] for s in segs if s.get("id", zone) == zone and s.get("col")), None)
+        if isinstance(col, (list, tuple)) and len(col) > 2:    # (WLED also takes [] and [kelvin])
+            self.rgb = tuple(col[:3])
+        if st.get("bri"):                          # bri:0 = off; WLED keeps the last brightness
             self.bri = max(1, min(100, round(st["bri"] / 2.55)))
 
     def _exec(self, cmd):
@@ -1210,7 +1223,7 @@ class LocalApi(threading.Thread):
                     body = {"version": SYNTAX_VERSION,
                             "base": "WLED /json/state (patch : champs omis = inchanges)",
                             "keys": ["on", "bri", "col", "cct", "ps", "tt", "nl",
-                                     "fx", "sx", "ix", "pal"],
+                                     "fx", "sx", "ix", "pal", "seg"],
                             "extensions": ["scene", "music"],
                             "commands": ["blackout", "restore", "snap:save:<nom>",
                                           "snap:<nom>", "beat:toggle", "beat:off",
