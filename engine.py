@@ -342,6 +342,7 @@ class BaseLamp(threading.Thread):
                         self._exec(cmd)
                 except Exception as e2:
                     log(self.name, "retry failed:", e2); self.ok = False
+            self._next_tt = None               # a fade is for one command, even if it had no use for it
 
 # =====================================================================================
 # TUYA PROTOCOL AUTOPSY — why this class is so defensive (2026-07-04)
@@ -868,15 +869,21 @@ class WledLamp(BaseLamp):
                 "col": list(col[:4]),            # full RGBW (dedicated white included)
                 "cct": seg.get("cct", 0),
                 "fx": seg.get("fx", 0),
-                "pal": seg.get("pal", 0)}
+                "pal": seg.get("pal", 0),
+                **{k: seg[k] for k in ("sx", "ix") if k in seg},         # speed, intensity
+                "cols": [list(c) for c in seg.get("col") or []]}         # + the effect's 2 others
 
     def snapshot_patch(self, s):
         # FLAT patch (v2 syntax): _apply itself places col/cct/fx/pal into seg.
         if not s.get("on", True):
             return {"on": False}
-        return {"on": True, "bri": round(s.get("bri", 60) * 2.55),
-                "col": list(s.get("col") or s.get("rgb") or [0, 0, 0]),
-                "cct": s.get("cct", 0), "fx": s.get("fx", 0), "pal": s.get("pal", 0)}
+        patch = {"on": True, "bri": round(s.get("bri", 60) * 2.55),
+                 "col": list(s.get("col") or s.get("rgb") or [0, 0, 0]),
+                 "cct": s.get("cct", 0), "fx": s.get("fx", 0), "pal": s.get("pal", 0)}
+        patch.update({k: s[k] for k in ("sx", "ix") if k in s})      # (not in older snapshots)
+        if s.get("cols"):
+            patch["seg"] = [{"col": s["cols"]}]
+        return patch
 
     def _seg(self, seg):
         # config "segment": N -> this plugin "lamp" only drives one zone of the strip
@@ -1596,14 +1603,20 @@ class Engine:
                 tgts = self.targets(settings)
                 holder = {}; evs = []
                 for l in tgts:
-                    ev = threading.Event(); evs.append(ev)
-                    l.q.put(("__snap__", holder, ev))
+                    if l.ok:                       # an offline lamp has no look to give
+                        ev = threading.Event(); evs.append(ev)
+                        l.q.put(("__snap__", holder, ev))
                 def _collect():
                     for ev in evs:
                         ev.wait(30)
-                    self.cfg.setdefault("snapshots", {})[name] = holder
+                    snaps = self.cfg.setdefault("snapshots", {})
+                    kept = {l.name: snaps[name][l.name] for l in tgts if l.name in snaps.get(name, {})}
+                    photos = dict(holder)          # (a late lamp may still write to holder)
+                    if not photos:
+                        log("snapshot '%s' not saved: no lamp answered" % name); return
+                    snaps[name] = dict(kept, **photos)     # a silent lamp keeps its previous look
                     self._dirty = True
-                    log("snapshot '%s' saved (%d lamps)" % (name, len(holder)))
+                    log("snapshot '%s' saved (%d lamps)" % (name, len(photos)))
                 threading.Thread(target=_collect, daemon=True).start()
                 return True
             name = cmd.split(":", 1)[1]
