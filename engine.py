@@ -736,6 +736,9 @@ class TuyaLamp(BaseLamp):
             self._colour(r, g, b); return
         log(self.name, "command unknown:", cmd)
 
+# Lamps are on the local network: never through the proxy this computer may be set up with.
+_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 class WledLamp(BaseLamp):
     """Lamps/strips on WLED firmware (ESP8266/ESP32), local JSON HTTP API.
 
@@ -785,6 +788,7 @@ class WledLamp(BaseLamp):
         try:
             info = json.loads(urllib.request.urlopen(
                 self._url("/json/info"), timeout=3).read())
+            self.mac = str(info.get("mac") or "")          # tells discovery which lamp this is
             self.ok = True
             log(self.name, "(WLED) OK @", self.c["host"],
                 "ver", info.get("ver", "?"), "leds", (info.get("leds") or {}).get("count", "?"))
@@ -943,9 +947,12 @@ class WledLamp(BaseLamp):
             try:
                 pr = json.loads(urllib.request.urlopen(self._url("/presets.json"), timeout=3).read())
                 used = {int(k) for k in pr if str(k).isdigit() and int(k) > 0}
-            except Exception:
-                pass
-            slot = next((i for i in range(1, 251) if i not in used), 1)
+            except Exception as e:                          # 404 = nothing saved yet
+                if getattr(e, "code", None) != 404:         # unknown content: slot 1 may be taken
+                    log(self.name, "preset NOT saved, its presets can't be read:", e); return
+            slot = next((i for i in range(1, 251) if i not in used), None)
+            if slot is None:
+                log(self.name, "preset NOT saved, the 250 slots are used"); return
             # optional custom name: "wled:psave:new:My Look" (name may contain ':')
             name = cmd.split(":", 3)[3] if cmd.count(":") >= 3 else PRESET_LABEL % slot
             self._post({"psave": slot, "n": name})
@@ -1123,19 +1130,31 @@ def discover_wled(subnets=None, timeout=0.4, workers=48):
     import concurrent.futures
     subs = subnets if subnets is not None else lamp_mod.local_subnets()
     found = {}
+    def read(ip):
+        # any device may answer here, some with an endless stream (camera): a WLED reply
+        # is about 2 kB, so give up on a long or a slow one
+        end = time.monotonic() + 3
+        data = b""
+        with _http.open("http://%s/json/info" % ip, timeout=timeout) as r:
+            while chunk := r.read1(8192):
+                data += chunk
+                if len(data) > 65536 or time.monotonic() > end:
+                    return None
+        return json.loads(data)
     def probe(ip):
         try:
-            info = json.loads(urllib.request.urlopen("http://%s/json/info" % ip, timeout=timeout).read())
+            info = read(ip)
         except Exception:
             return
         # WLED signature: 'ver' field + (leds or brand). Avoids false positives.
-        if info.get("ver") and (info.get("leds") or info.get("brand")):
-            found[ip] = {"name": info.get("name") or "WLED", "host": ip,
-                         "type": "wled", "mac": info.get("mac", "")}
+        if isinstance(info, dict) and info.get("ver") and (info.get("leds") or info.get("brand")):
+            found[ip] = {"name": str(info.get("name") or "WLED"), "host": ip,
+                         "type": "wled", "mac": str(info.get("mac") or "")}
     ips = ["%s.%d" % (s, i) for s in subs for i in range(1, 255)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(probe, ips))
-    return list(found.values())
+    # stable order: which of two lamps with the same name gets it must not vary
+    return sorted(found.values(), key=lambda d: (d["mac"], d["host"]))
 
 class LocalApi(threading.Thread):
     """LOCAL entry point of the plugin (architecture principle, 2026-07-03).
@@ -1298,20 +1317,32 @@ class Engine:
         # comparing raw strings never matched, so discovery kept re-adding the SAME lamp as a
         # duplicate "L1 (86)" (Benoit 2026-07-15). Strip separators on both sides.
         nmac = lambda m: (m or "").lower().replace(":", "").replace("-", "")
+        # a lamp configured by name ("wled-abc.local") without its mac: the mac it gave on
+        # connect tells that it is the one found here by address
+        mac_of = lambda l: nmac(l.c.get("mac") or getattr(l, "mac", ""))
+        online = {d["host"].lower(): nmac(d.get("mac")) for d in found}
         with self._lamps_lock:
+            by_mac = {mac_of(l): l for l in self.lamps if mac_of(l)}
+            # SAME physical lamp (mac) at a NEW ip -> follow it, with each of its zones (roam-proof,
+            # and no mDNS latency). Update the config host + persist.
+            for d, lamp in [(d, l) for d in found for l in self.lamps]:
+                m = nmac(d.get("mac"))
+                if not m or mac_of(lamp) != m:
+                    continue
+                old = (lamp.c.get("host") or "").lower()
+                # Not when it still answers at the address we have, nor when it was configured by
+                # name only: an address alone would not follow it.
+                if online.get(old, "gone") not in (m, "") and \
+                        (lamp.c.get("mac") or (not old.strip("0123456789.:") and not lamp.ok)):
+                    lamp.c["host"] = d["host"]; self._dirty = True
+                    log("discovery: ~", lamp.name, "moved to", d["host"])
             have = {(l.c.get("host") or "").lower() for l in self.lamps}
-            by_mac = {nmac(l.c.get("mac")): l for l in self.lamps if l.c.get("mac")}
             names = {l.name for l in self.lamps}
             for d in found:
                 if d["host"].lower() in have:
                     continue
                 m = nmac(d.get("mac"))
-                if m and m in by_mac:                      # SAME physical lamp (mac) at a NEW ip -> follow it
-                    lamp = by_mac[m]                        # (roam-proof, and no mDNS latency). Update the
-                    if (lamp.c.get("host") or "").lower() != d["host"].lower():   # config host + persist.
-                        lamp.c["host"] = d["host"]; self._dirty = True
-                        have.add(d["host"].lower())
-                        log("discovery: ~", lamp.name, "moved to", d["host"])
+                if m and m in by_mac:
                     continue
                 name = d["name"] or d["host"]
                 if name in names:                      # disambiguate identical names
@@ -1323,6 +1354,8 @@ class Engine:
                 lamp.engine = self
                 self.lamps.append(lamp); lamp.start()
                 names.add(name); have.add(d["host"].lower())
+                if m:
+                    by_mac[m] = lamp                       # its other address, if any, is not a 2nd lamp
                 added += 1
                 log("discovery: +", name, "@", d["host"])
         if added and not quiet:
