@@ -168,12 +168,76 @@ def mango_deauth(mac, cfg):
         log("deauth failed:", e)
         return False
 
+class LampQueue(queue.Queue):
+    """FIFO of commands for one lamp, in which a state patch joins the one waiting just before it
+    when a single patch can do what the two would do in turn.
+
+    A fader sends ~100 patches/s and a lamp absorbs ~20: without this the lamp keeps
+    replaying old positions for seconds after the hand has stopped, and an unreachable
+    lamp piles up commands without limit. Nothing is dropped while the lamp keeps up."""
+    # absolute values that say nothing about the other fields. Not "ps"/"scene" (they
+    # change everything) nor "tt" (it belongs to the command it came with), except 0:
+    # beat pulses are instant, and two instant patches in a row are an instant patch.
+    FIELDS = frozenset(("on", "bri", "col", "cct", "fx", "sx", "ix", "pal"))
+    MAX_PIXELS = 256                           # in one request: WLED has a limited buffer
+
+    def _put(self, item):                      # called by put(), under the queue's lock
+        # (a patch after "tt1:" has its own fade: it stays alone)
+        while self.queue and not (len(self.queue) > 1 and str(self.queue[-2]).startswith("tt1:")):
+            both = self._join(self.queue[-1], item)
+            if both is None:
+                break
+            self.queue.pop()
+            item = both
+        self.queue.append(item)
+
+    @classmethod
+    def _join(cls, first, then):
+        """The patch that does what these two do in turn, or None."""
+        if cls._plain(first) and cls._plain(then) and first.get("tt") == then.get("tt"):
+            if first.keys() <= then.keys() and not (first.get("bri") and then.get("bri") == 0):
+                return then                    # ("bri":0 = off, at the brightness given before)
+            both = {**first, **then}
+            # the order counts around an "off", and between a colour and a white
+            lit = all(p.get("on", True) and p.get("bri", 1) for p in (first, then))
+            return both if lit and not {"col", "cct"} <= both.keys() else None
+        zone, leds = cls._pixels(then)
+        zone0, leds0 = cls._pixels(first) if leds else (None, {})
+        leds = {**leds0, **leds}                                     # the last colour wins
+        if not leds0 or zone != zone0 or len(leds) > cls.MAX_PIXELS:
+            return None
+        return {**first, **then, "seg": [{**then["seg"][0], "i": [x for led in leds.items() for x in led]}]}
+
+    @staticmethod
+    def _pixels(item):
+        """(segment id, {LED: colour}) of a patch that only colours single LEDs: strip mode sends
+        one per note and 30 a second while notes fade. Else (None, {})."""
+        if not isinstance(item, dict) or not {"on", "seg"} >= item.keys() or item.get("on", True) is not True:
+            return None, {}
+        segs = item.get("seg")
+        if not isinstance(segs, list) or len(segs) != 1 or not isinstance(segs[0], dict) or \
+                not {"id", "i"} >= segs[0].keys() or not isinstance(segs[0].get("i"), list):
+            return None, {}
+        leds, colours = segs[0]["i"][::2], segs[0]["i"][1::2]
+        if len(leds) != len(colours) or not all(isinstance(n, int) for n in leds) or \
+                any(isinstance(c, int) for c in colours):          # [from, to, colour]: a range
+            return None, {}
+        return segs[0].get("id"), dict(zip(leds, colours))
+
+    @classmethod
+    def _plain(cls, item):
+        # a string value is relative ("t", "~10") or random ("r"): every one of them counts
+        return isinstance(item, dict) and cls.FIELDS.issuperset(item.keys() - {"tt"}) and \
+            item.get("tt") in (None, 0) and \
+            not any(isinstance(v, str) for v in item.values())
+
+
 class BaseLamp(threading.Thread):
     """Common base: command queue + life loop. Subclasses: _connect/_exec/_heartbeat."""
     def __init__(self, conf, state):
         super().__init__(daemon=True)
         self.c = conf; self.state = state
-        self.q = queue.Queue()
+        self.q = LampQueue()
         self.ok = False; self.stop = False
         self.bri = 60; self.is_on = True
         self.rgb = (0, 100, 200)        # last RGB sent — used for tt/blackout/snapshot
