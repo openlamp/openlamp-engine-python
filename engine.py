@@ -1168,6 +1168,24 @@ class LocalApi(threading.Thread):
                 self.end_headers()
                 self.wfile.write(data)
 
+            def parse_request(self):
+                # A web page can make the user's browser call 127.0.0.1. Browsers say so, local
+                # tools don't: Origin on every POST, Sec-Fetch-Site on the GETs that carry no
+                # Origin; and Host keeps the page's own name when that name points here.
+                if not super().parse_request():
+                    return False
+                h = self.headers
+                host = h.get("Host", "").rsplit(":", 1)[0].lower()
+                site = h.get("Sec-Fetch-Site")
+                path = urllib.parse.urlparse(self.path).path
+                typed = site == "none" and self.command == "GET" and \
+                    path in ("/status", "/syntax", "/json/state")      # address bar, reading only
+                if host in ("", "127.0.0.1", "localhost") and "Origin" not in h \
+                        and (site is None or typed):
+                    return True
+                self._reply({"error": "refused: request from a web page"}, 403)
+                return False
+
             def do_POST(self):
                 # WLED-compatible endpoint (OpenLamp State): a JSON state patch
                 # applies to the targeted lamps (?lamps=..., empty = all). Tools
