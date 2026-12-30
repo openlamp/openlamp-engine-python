@@ -40,7 +40,7 @@ def test_looks_and_util():
     br.dispatch([0x90, 67, 100])                  # white
     check("look white", sent[-1], ('{"col":[255,255,255],"fx":0}', []))
     br.dispatch([0x90, 68, 100])                  # effect look
-    check("look effect", sent[-1], ('{"fx":1,"sx":128,"ix":128,"pal":0}', []))
+    check("look effect", sent[-1], ('{"fx":1,"sx":128,"ix":128}', []))
     br.dispatch([0x90, 48, 100])                  # off
     check("util off", sent[-1], ('{"on":false}', []))
     br.dispatch([0x90, 53, 100])                  # blackout
@@ -60,7 +60,13 @@ def test_cc():
     br.dispatch([0xB0, 1, 100])                   # CC1 bri
     check("cc bri", sent[-1], ('{"bri":201}', []))
     br.dispatch([0xB0, 5, 64])                    # CC5 fx (fallback fxcount 118)
-    check("cc fx", sent[-1], ('{"fx":59,"sx":128,"ix":128,"pal":0}', []))
+    check("cc fx", sent[-1], ('{"fx":59}', []))
+    for num, cmd in ((6, '{"sx":201}'), (7, '{"ix":201}'), (8, '{"pal":55}')):
+        br.dispatch([0xB0, num, 100])             # each CC sends its own parameter only
+        check("cc %d" % num, sent[-1], (cmd, []))
+    br.dispatch([0x90, 60, 100])                  # red...
+    br.dispatch([0x90, 68, 100])                  # ...and back to the effect set by CC 5-7
+    check("look effect from the CCs", sent[-1], ('{"fx":59,"sx":201,"ix":201}', []))
 
 
 def test_program_change():
