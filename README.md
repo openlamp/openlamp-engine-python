@@ -10,7 +10,7 @@ Part of the [OpenLamp](https://github.com/openlamp/openlamp) family:
 
 | Layer | Repo | Role |
 |---|---|---|
-| Engine (this repo) | `openlamp/engine` | drivers + dispatcher + local API + daemon + CLI (Python reference) |
+| Engine (this repo) | `openlamp/openlamp-engine-python` | drivers + dispatcher + local API + daemon + CLI (Python reference) |
 | Engine, JS port | [openlamp-engine-node](https://github.com/openlamp/openlamp-engine-node) | same contract on Node/tuyapi — for JS-first environments |
 | Ableton Live frontend | [live](https://github.com/openlamp/openlamp-pack-ableton) | drive lamps from a Live set (emits OpenLamp MIDI) |
 | MIDI convention | [OpenLamp MIDI](https://github.com/openlamp/openlamp-spec-midi) | the MIDI↔WLED spec this engine implements (see `midi.py`) |
@@ -168,8 +168,9 @@ reproduce it for well under €40 for a two-lamp stereo stage:
 `openlamp-lamp` publishes via **Trusted Publishing (OIDC)** — no token in the repo.
 `.github/workflows/publish.yml` builds + publishes on each GitHub **Release**. One-time:
 
-1. **PyPI → Add a pending publisher** (<https://pypi.org> → *Publishing*): project
-   `openlamp-lamp`, owner `openlamp`, repo `engine`, workflow `publish.yml`, environment `pypi`.
+1. **PyPI → `openlamp-lamp` → Manage → Publishing → Add a new publisher**: owner `openlamp`,
+   repo `openlamp-engine-python`, workflow `publish.yml`, environment `pypi`. Up to 0.1.2 the
+   repo was called `openlamp/engine`: PyPI refuses the new name until it is added.
 2. **GitHub → Settings → Environments → New** → `pypi`.
 3. Bump `version` in `pyproject.toml`, commit, cut a GitHub Release (tag `v0.1.0`) →
    the workflow builds and publishes. Then `pip install openlamp-lamp` works everywhere.
