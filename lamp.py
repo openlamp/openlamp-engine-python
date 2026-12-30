@@ -27,16 +27,37 @@ COLORS = {"jaune":(255,210,0),"violet":(150,70,170),"orange":(255,125,0),
 PALIERS = {"lueur":1, "veilleuse":10, "tamise":30, "moyen":55, "fort":80, "max":100}
 
 def norm_mac(s):
-    return ":".join(str(int(o,16)) for o in s.lower().split(":"))
+    """The 12 hex digits of a MAC however it is written (a:b:c:1:2:3 on macOS, AA-BB-... on
+    Windows, aabbcc... from WLED); None when it is not one."""
+    parts = re.split("[:-]", (s or "").strip().lower())
+    mac = "".join(p.zfill(2) for p in parts) if len(parts) == 6 else "".join(parts)
+    return mac if re.fullmatch("[0-9a-f]{12}", mac) else None
+
+def _output(*cmd):
+    """What a system tool prints; "" when this machine doesn't have it (each OS has its own)."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                              timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 def local_subnets():
     # Every /24 of the machine's active interfaces: a lamp may sit on the home LAN
     # or, away, on a separate travel-router subnet. Scanning only the last known
     # subnet missed the lamp whenever it switched networks.
-    out = subprocess.run(["ifconfig"], capture_output=True, text=True).stdout
+    # macOS and BSD, then Linux, then Windows ("IPv4 Address. . . : 192.168.1.5", translated).
+    out = _output("ifconfig") or _output("ip", "-4", "-o", "addr") or _output("ipconfig")
+    found = re.findall(r"(?:inet (?:addr:)?|IPv4.*?: *)(\d+\.\d+\.\d+)\.\d+", out)
+    if not found:                       # no tool at all: at least the subnet of the default route
+        import socket
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 9))        # picks the interface, sends nothing
+                found = [s.getsockname()[0].rsplit(".", 1)[0]]
+        except OSError:
+            pass
     nets = []
-    for m in re.finditer(r"inet (\d+\.\d+\.\d+)\.\d+", out):
-        p = m.group(1)
+    for p in found:
         if p not in nets and not p.startswith("127.") and not p.startswith("169.254"):
             nets.append(p)
     return nets
@@ -44,21 +65,48 @@ def local_subnets():
 _swept = set()   # subnets already scanned this run — 2 lamps don't rescan twice
 _sweep_lock = threading.Lock()  # 2 fallback threads: one scans, the other waits
 
+def sweep(subnet):
+    """Contact the 254 addresses of a subnet so that the lamps show up in the ARP table."""
+    import socket, time
+    ips = ["%s.%d" % (subnet, i) for i in range(1, 255)]
+    # one packet, 1 s at most: the option for it is not the same everywhere
+    ping = (["ping", "-n", "1", "-w", "1000"] if os.name == "nt" else
+            ["ping", "-c1", "-t1"] if sys.platform == "darwin" else ["ping", "-c1", "-W1"])
+    try:
+        ps = [subprocess.Popen(ping + [ip], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              for ip in ips]
+        for p in ps: p.wait()
+    except FileNotFoundError:           # no ping: any packet makes the system ask for the MAC
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for ip in ips:
+                try: s.sendto(b"", (ip, 9))
+                except OSError: pass
+        time.sleep(1)
+
+def arp_table():
+    """{mac: ip} of the machines this one has just talked to."""
+    out = _output("arp", "-a" if os.name == "nt" else "-an") or _output("ip", "neigh")
+    if not out:
+        try:
+            with open("/proc/net/arp") as f: out = f.read()
+        except OSError: pass
+    table: "dict[str, str]" = {}
+    for ln in out.splitlines():
+        ip = re.search(r"\d+\.\d+\.\d+\.\d+", ln)
+        mac = re.search(r"\b[0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5}\b", ln)
+        if ip and mac:
+            table.setdefault(norm_mac(mac.group()), ip.group())
+    return table
+
 def find_ip_by_mac(mac, subnet):
+    mac = norm_mac(mac)
+    if not mac:
+        return None
     with _sweep_lock:
         if subnet not in _swept:
             _swept.add(subnet)
-            ps = [subprocess.Popen(["ping","-c1","-t1","%s.%d"%(subnet,i)],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(1,255)]
-            for p in ps: p.wait()
-    out = subprocess.run(["arp","-an"], capture_output=True, text=True).stdout
-    t = norm_mac(mac)
-    for ln in out.splitlines():
-        m = re.search(r"at ([0-9a-f:]+)", ln.lower())
-        ipm = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", ln)
-        if m and ipm and norm_mac(m.group(1)) == t:
-            return ipm.group(1)
-    return None
+            sweep(subnet)
+    return arp_table().get(mac)
 
 def find_ip_any_subnet(mac):
     for sn in local_subnets():
