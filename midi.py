@@ -231,7 +231,7 @@ class Bridge:
         self.fx = {}                  # per-channel WLED effect {fx,sx,ix,pal}
         self.beat = {}                # per-channel beat-mode on/off
         self.bri = {}                 # per-channel set brightness (for beat pulse + settle)
-        self.voices = {}              # MPE mode: member-channel -> voice {lamp,base,hue,sat}
+        self.voices = {}              # MPE mode: member-channel -> voice {note,lamp,base,hue,sat}
         self.strip_held = {}          # strip mode: note -> {"leds":[..], "col":(r,g,b)} currently lit
         self.zone_held = {}           # strip "zone" posfn: chan -> [held notes]
         self.zone_lit = {}            # strip "zone" posfn: chan -> [led indices currently lit]
@@ -543,7 +543,12 @@ class Bridge:
         mpe = self.cfg.get("mpe", {})
         pool = mpe.get("voices") or ["L1", "L2", "L3", "L4"]
         first = mpe.get("first_member", 2)
-        return pool[(chan - first) % len(pool)]
+        own = pool[(chan - first) % len(pool)]
+        # A controller deals its notes over up to 15 channels: with fewer lamps, a channel
+        # borrows a free lamp rather than cut a note that is still held.
+        # None free: the oldest note gives way (a dict keeps the order of insertion).
+        busy = [v["lamp"] for c, v in self.voices.items() if c != chan]
+        return next((name for name in [own, *pool] if name not in busy), None) or busy[0]
 
     def _mpe_send_col(self, chan):
         v = self.voices.get(chan)
@@ -553,16 +558,21 @@ class Bridge:
         send('{"col":[%d,%d,%d]}' % (round(r*255), round(g*255), round(b*255)), [v["lamp"]])
 
     def on_mpe_note_on(self, chan, note, vel):
-        lamp = self._mpe_voice_lamp(chan)
+        held = self.voices.get(chan)                   # legato: the channel keeps its lamp
+        lamp = held["lamp"] if held else self._mpe_voice_lamp(chan)
+        for c in [c for c, v in self.voices.items() if v["lamp"] == lamp]:
+            del self.voices[c]                         # all lamps taken: the older note loses its own
         base = (note % 12) / 12.0                      # pitch class -> base hue
-        self.voices[chan] = {"lamp": lamp, "base": base, "hue": base, "sat": 1.0}
+        self.voices[chan] = {"note": note, "lamp": lamp, "base": base, "hue": base, "sat": 1.0}
         r, g, b = colorsys.hsv_to_rgb(base, 1.0, 1.0)
         send('{"on":true,"col":[%d,%d,%d],"bri":%d}' % (
             round(r*255), round(g*255), round(b*255), round(vel / 127 * 255)), [lamp])
 
-    def on_mpe_note_off(self, chan):
-        v = self.voices.pop(chan, None)
-        if v:
+    def on_mpe_note_off(self, chan, note=None):
+        """Release the channel's voice; a note it has already left (legato) changes nothing."""
+        v = self.voices.get(chan)
+        if v and note in (None, v["note"]):
+            del self.voices[chan]
             send('{"bri":0}', [v["lamp"]])
 
     def on_mpe_pressure(self, chan, val):              # Z axis -> brightness
@@ -586,12 +596,17 @@ class Bridge:
 
     def dispatch_mpe(self, msg):
         typ, chan = msg[0] & 0xF0, (msg[0] & 0x0F) + 1
-        if chan == self.cfg.get("mpe", {}).get("master", 1):
+        master = chan == self.cfg.get("mpe", {}).get("master", 1)
+        if typ == 0xB0 and msg[1] in (120, 123):       # all sound / all notes off
+            for c in list(self.voices) if master else [chan]:
+                self.on_mpe_note_off(c)
+            return
+        if master:
             return                                     # master channel: global, ignored here
         if typ == 0x90 and msg[2] > 0:
             self.on_mpe_note_on(chan, msg[1], msg[2])
         elif typ == 0x80 or (typ == 0x90 and msg[2] == 0):
-            self.on_mpe_note_off(chan)
+            self.on_mpe_note_off(chan, msg[1])
         elif typ == 0xD0:                              # channel pressure
             self.on_mpe_pressure(chan, msg[1])
         elif typ == 0xB0 and msg[1] == 74:             # CC74 slide / timbre
