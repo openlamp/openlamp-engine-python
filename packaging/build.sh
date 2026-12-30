@@ -5,8 +5,9 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# Deps: pyinstaller + the runtime libs. pystray+Pillow are optional (tray icon).
-python3 -m pip install --quiet --upgrade pyinstaller python-rtmidi tinytuya pystray Pillow
+# Deps: pyinstaller + the runtime libs. pystray+Pillow are optional (tray icon), and so is
+# websocket-client (real-state feedback, "feedback_wled" in midi-mapping.json).
+python3 -m pip install --quiet --upgrade pyinstaller python-rtmidi tinytuya pystray Pillow websocket-client
 
 echo "Building OpenLamp (headless bundle)…"
 python3 -m PyInstaller --noconfirm --clean packaging/openlamp.spec

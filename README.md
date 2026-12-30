@@ -95,6 +95,11 @@ packaging/build.sh      # -> dist/OpenLamp.app (macOS) / dist/OpenLamp/ (Windows
 The **build is free** and the unsigned bundle runs for personal use (right-click → Open, or
 `xattr -d com.apple.quarantine OpenLamp.app`).
 
+The app keeps its config in `~/.config/openlamp/`: `tuya-lamps.json` (see [Config](#config)) and
+`midi-mapping.json`, both created on first start. WLED lamps are discovered without any config.
+Windows has no virtual MIDI ports: create one named `OpenLamp` with
+[loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html) before starting the app.
+
 > **⏸ Code-signing + notarising is deferred — a *later* task, done only when we publish a public
 > download.** It exists only to remove the Gatekeeper/SmartScreen warning for third-party
 > downloaders, and its one cost (Apple Developer Program, 99 $/yr) isn't worth paying until there's

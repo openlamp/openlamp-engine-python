@@ -64,7 +64,12 @@ def log(*a):
             pass
 
 # lamp.py provides COLORS, PALIERS, scale, cur_bri_pct, local_subnets, find_ip_any_subnet
-spec = importlib.util.spec_from_file_location("lamp", os.path.join(LAMPS_DIR, "lamp.py"))
+# (beside the config when there is one there, else the one shipped with this file: the
+# packaged app keeps its config in the user's folder, and only that)
+_LAMP_PY = os.path.join(LAMPS_DIR, "lamp.py")
+if not os.path.isfile(_LAMP_PY):
+    _LAMP_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lamp.py")
+spec = importlib.util.spec_from_file_location("lamp", _LAMP_PY)
 lamp_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lamp_mod)
 COLOR_ORDER = list(lamp_mod.COLORS.keys())

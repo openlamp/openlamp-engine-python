@@ -14,11 +14,16 @@ status + lamp config only, not a rich control surface (that stays out of scope h
 Build: see packaging/ (openlamp.spec + build.sh + SIGNING.md). Signing/notarisation needs
 your Apple Developer ID (macOS) / code-signing cert (Windows) — documented in SIGNING.md.
 
+The packaged app keeps its two config files in ~/.config/openlamp, where the `lamp` command
+looks too: tuya-lamps.json (the lamps) and midi-mapping.json. The bundle itself may be read-only
+or signed, and an update replaces it.
+
 Run from source (for testing before bundling):  python3 app.py
 """
-import os, sys, time, importlib.util
+import json, os, sys, time, importlib.util
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+USER_DIR = os.path.expanduser("~/.config/openlamp")
 
 
 def _load(name):
@@ -29,6 +34,18 @@ def _load(name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _user_config():
+    """Make sure the user's folder exists, with a lamp list to complete, and have the engine
+    use it. OPENLAMP_LAMPS_DIR, when set, still decides where the lamps are."""
+    os.makedirs(USER_DIR, exist_ok=True)
+    if os.environ.setdefault("OPENLAMP_LAMPS_DIR", USER_DIR) == USER_DIR:
+        try:
+            with open(os.path.join(USER_DIR, "tuya-lamps.json"), "x") as f:
+                json.dump({"lamps": []}, f, indent=2)      # WLED lamps are discovered
+        except FileExistsError:
+            pass
 
 
 def _run_tray(status_text, on_quit):
@@ -52,8 +69,13 @@ def _run_tray(status_text, on_quit):
 
 
 def main():
+    packaged = getattr(sys, "frozen", False)
+    if packaged:
+        _user_config()
     engine = _load("engine")
     midi = _load("midi")
+    if packaged:
+        midi.CONFIG = os.path.join(USER_DIR, "midi-mapping.json")
 
     engine.log("app: starting engine (headless, no Stream Deck)")
     engine.Engine()                                 # brings up lamp connections + API :8377

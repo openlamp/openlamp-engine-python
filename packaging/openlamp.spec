@@ -7,6 +7,8 @@
 # app.py loads engine.py / midi.py / lamp.py by file path at runtime, so they ship as DATA
 # files next to the executable (PyInstaller unpacks them into sys._MEIPASS). rtmidi + tinytuya
 # are the native deps; pystray + Pillow are optional (tray icon) and included if installed.
+# They are hidden imports as well: PyInstaller doesn't look inside data files, and would
+# otherwise leave out whatever only they import.
 
 import os
 block_cipher = None
@@ -19,7 +21,8 @@ a = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=datas,
-    hiddenimports=["rtmidi", "tinytuya", "pystray", "PIL.Image", "PIL.ImageDraw"],
+    hiddenimports=["engine", "midi", "lamp", "rtmidi", "tinytuya", "websocket",
+                   "pystray", "PIL.Image", "PIL.ImageDraw"],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
