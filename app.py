@@ -51,10 +51,36 @@ def _run_tray(status_text, on_quit):
     return True
 
 
+def _stop_on_sigterm():
+    """SIGTERM stops the app cleanly, like Ctrl-C does. Python only runs a signal handler between
+    two instructions of the main thread, and on macOS the tray's loop keeps that one in native
+    code: so the signal wakes up a thread, which does the work."""
+    import atexit, signal, socket, threading
+    ear, bell = socket.socketpair()
+    bell.setblocking(False)
+
+    def wait(bell=bell):                             # (keeps the socket open)
+        while ear.recv(1)[0] != signal.SIGTERM:
+            pass
+        try:
+            atexit._run_exitfuncs()                  # stops beatsync
+        finally:
+            os._exit(0)
+
+    signal.set_wakeup_fd(bell.fileno())
+    # The handler rings as well: GTK's loop puts its own wakeup fd in place of this one.
+    signal.signal(signal.SIGTERM, lambda *_: bell.send(bytes([signal.SIGTERM])))
+    threading.Thread(target=wait, daemon=True).start()
+
+
 def main():
     engine = _load("engine")
     midi = _load("midi")
 
+    if engine.api_in_use():
+        sys.exit("OpenLamp is already running (port %d is in use): quit the other one first, or the "
+                 "Stream Deck app." % engine.API_PORT)
+    _stop_on_sigterm()
     engine.log("app: starting engine (headless, no Stream Deck)")
     engine.Engine()                                 # brings up lamp connections + API :8377
     cfg = midi.load_cfg()

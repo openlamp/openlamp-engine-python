@@ -122,6 +122,10 @@ Every host binds port 8377 (and a Tuya lamp additionally accepts only **one** lo
 So run **either** the Stream Deck plugin (it embeds this engine in-process) **or**
 `daemon.py` — never both. Deck sessions → plugin; CLI/MIDI-only sessions → daemon.
 
+`daemon.py` and the desktop app refuse to start next to another engine. An embedded engine
+doesn't check: a host has to call `engine.api_in_use()` before `Engine()`. Unless the plugin
+does, don't load `com.openlamp.daemon.plist` on a computer that runs it.
+
 ## Why 8-bit values (0–255)
 
 OLS uses 8-bit for brightness and per-channel color, for three reasons:
