@@ -52,6 +52,9 @@ It finds your lamp config (with local keys) from `$OPENLAMP_LAMPS`, else
 OpenLamp daemon is running, the CLI routes through its local API
 (`127.0.0.1:8377`) for instant response; otherwise it drives the lamps directly.
 
+The exit status is 0 when every lamp was reached (through the daemon: when every lamp is
+online), else 1. In a script, `lamp rouge || true` carries on anyway.
+
 > Only the CLI (`lamp.py`) ships on PyPI. The engine + headless daemon stay in this
 > repo (they couple to a local file layout — a clean engine package is a follow-up).
 
