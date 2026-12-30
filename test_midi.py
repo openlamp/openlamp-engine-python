@@ -23,6 +23,7 @@ def bridge(**over):
     br = midi.Bridge(cfg)
     sent = []
     midi.send = lambda cmd, lamps: sent.append((cmd, lamps))
+    midi.lamp_state = lambda target: {}          # whatever engine runs on this machine
     return br, sent
 
 

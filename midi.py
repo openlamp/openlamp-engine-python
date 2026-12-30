@@ -175,6 +175,39 @@ def send(cmd, lamps):
         print("  ! engine API unreachable (is the daemon running?):", e)
 
 
+# The engine is on this machine: a proxy set in the environment has no part in it.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def lamp_state(target):
+    """What the engine has for a target: {"on": are all its lamps on, "bri": 0-255 (its first
+    lamp online)}, or {} when it can't tell."""
+    q = urllib.parse.urlencode({"lamps": ",".join(target)} if target else {})
+    try:
+        with _direct.open(API + "/json/state?" + q, timeout=1) as r:
+            st = json.load(r)
+        lit = [lamp["on"] for lamp in st["lamps"].values()]
+        return {"on": bool(lit) and all(lit), "bri": int(st["bri"])}
+    except Exception:
+        return {}
+
+
+def effect_of(cmd):
+    """What a command does to a lamp: (power, brightness), None = nothing. Power is True for on,
+    False for dark, "t" for a toggle."""
+    words = {"on": True, "restore": True, "off": False, "blackout": False, "toggle": "t"}
+    if cmd in words:
+        return words[cmd], None
+    try:
+        patch = json.loads(cmd)
+        on, bri = patch.get("on"), patch.get("bri")
+    except (ValueError, AttributeError):         # another command word, not a patch
+        return None, None
+    if on is None and bri is not None:
+        on = bri != 0
+    return on, bri if isinstance(bri, int) and bri > 0 else None
+
+
 class Feedback:
     """Reflects state back out a MIDI OUT port, in the OpenLamp MIDI language, so a control
     surface can mirror it (pad LEDs / faders). No-op when no port is configured."""
@@ -222,9 +255,12 @@ class Bridge:
         self.cfg = cfg
         self.fb = Feedback(None)      # replaced in main() when "feedback" is enabled
         self.active_look = {}         # per-channel currently-shown look note (for exclusive LED)
-        self.clock_ticks = 0
-        self.clock_t0 = None
+        self.clock_ticks = -1         # position in the song, in ticks: the first tick is 0, a beat
+        self.beat_times = []          # when the last beats fell (tempo derivation)
         self.last_bpm = None
+        self.tempo_due = False        # a command has ended the engine's tempo pulse
+        self.dark = {}                # channels turned off from here -> when: no pulse there
+        self.pulsed = set()           # channels whose lamps are in a pulse, maybe in its trough
         self.hue = {}                 # per-channel hue (continuous colour)
         self.sat = {}                 # per-channel saturation
         self.cc_msb = {}              # high-res CC: chan -> {base-cc -> last MSB value}
@@ -238,7 +274,9 @@ class Bridge:
         self.strip_fading = {}        # strip mode: led index -> {"col":(r,g,b), "t0":monotonic} ramping to black
         self.strip_lock = threading.Lock()   # guards strip_held/strip_fading (MIDI cb + fade thread)
         self.beat_pending = {}        # per-window beat batching: target-key -> (cmd, target); latest wins
-        self.beat_lock = threading.Lock()
+        self.beat_lock = threading.Lock()    # guards beat_pending
+        self.bri_at = {}              # when self.bri was last known to be right
+        self.pulse_lock = threading.Lock()   # held while a pulse is being sent
 
     def _target(self, chan):
         chans = self.cfg.get("channels")
@@ -285,10 +323,10 @@ class Bridge:
                 else:
                     cmd = '{"col":[%d,%d,%d],"fx":0}' % (r, g, b)
             print("  ch->%s  look note %d -> %s" % (target or "all", note, cmd))
-            send(cmd, target)
+            self._command(cmd, chan, target)
             self._fb_look(chan, note)                # reflect: light this look, unlight the last
         elif n in util:
-            send(util[n], target)
+            self._command(util[n], chan, target)
             self.fb.note_on(chan, note)              # reflect the util press (momentary confirm)
         elif n in mods:
             m = mods[n]
@@ -298,14 +336,72 @@ class Bridge:
                 st = not self.beat.get(chan, False)  # toggle per channel
                 self.beat[chan] = st
                 print("  ch->%s  beat %s" % (target or "all", "on" if st else "off"))
-                if not st:                           # leaving beat mode: settle brightness
-                    send('{"bri":%d}' % self.bri.get(chan, 255), target)
+                if st:
+                    self.dark.pop(chan, None)        # asking for a beat is asking for light
+                    self._base_bri(chan)
+                    self.pulsed.add(chan)
+                else:                                # leaving beat mode: settle brightness
+                    self._settle(chan)
+
+    def _command(self, cmd, chan, target, power=None):
+        """Send a command that may change the power or the brightness, and keep the beat in step.
+        A pulse sets the brightness, which relights a lamp: the beat must be silent on a channel
+        that was turned off, until something turns it on again."""
+        on, bri = effect_of(cmd)
+        on = power if on is None else on
+        # no target = every lamp
+        chans = {chan} if target else {chan, self.cfg.get("clock_channel", 1), *self.beat}
+        for c in chans if on else ():
+            if self._relit(c):                       # as it was left there, trough or not
+                self.pulsed.discard(c)
+        if on == "t":
+            on = chan in self.dark
+        if cmd.startswith("cycle:"):
+            self.tempo_due = False                   # an animation as well: it takes over
+        for c in chans:
+            if on is False:
+                self._drop_pulse(c)
+                self.dark[c] = time.monotonic()
+            if bri:
+                self.bri[c], self.bri_at[c] = bri, time.monotonic()
+                self.pulsed.discard(c)
+        send(cmd, target)
+        for c in chans if on else ():
+            if self.dark.pop(c, None):
+                self._settle(c)                      # it may have been turned off in the trough
+
+    def _relit(self, chan):
+        """Was a channel turned off from here turned on elsewhere since? If so it is not dark."""
+        if time.monotonic() - self.dark.get(chan, time.monotonic()) <= 1:
+            return False                             # (the engine needs a moment to turn it off)
+        relit = lamp_state(self._target(chan) or []).get("on")
+        if relit:
+            self.dark.pop(chan, None)
+        return relit
+
+    def _base_bri(self, chan):
+        """The brightness the beat pulses from and settles to: the one just set from this channel,
+        else the one the lamps have when the pulse starts."""
+        now = time.monotonic()
+        known = self.bri_at.get(chan, now - 9)
+        if chan not in self.pulsed and now - known > 1:
+            bri = lamp_state(self._target(chan) or []).get("bri") or self.bri.get(chan, 255)
+            if self.bri_at.get(chan, now - 9) == known:      # (a fader may have moved meanwhile)
+                self.bri[chan], self.bri_at[chan] = bri, now
+        return self.bri[chan]
+
+    def _settle(self, chan):
+        """Leave the pulse: back to the base brightness, whichever half of the beat we are in."""
+        self._drop_pulse(chan)
+        if chan in self.pulsed and chan not in self.dark:
+            send('{"bri":%d}' % self.bri[chan], self._target(chan) or [])
+            self.pulsed.discard(chan)
+            self.bri_at[chan] = time.monotonic()
 
     def _apply_cc(self, kind, f, target, chan):
         """Apply a CC by its normalised fraction f in [0,1] — shared by 7-bit and 14-bit paths."""
         if kind == "bri":
-            self.bri[chan] = round(f * 255)
-            send('{"bri":%d}' % self.bri[chan], target)
+            self._command('{"bri":%d}' % round(f * 255), chan, target)
         elif kind == "cct":
             send('{"cct":%d}' % round(f * 255), target)
         elif kind in ("hue", "sat"):
@@ -343,10 +439,10 @@ class Bridge:
             self.cc_msb.setdefault(chan, {})[num] = val   # remember MSB; the LSB (num+32) refines it
         self._apply_cc(kind, val / 127.0, target, chan)   # 7-bit (provisional when high-res)
 
-    def on_program(self, prog, target):
+    def on_program(self, prog, target, chan=1):
         progs = self.cfg.get("programs") or []
         if not progs:
-            send('{"ps":%d}' % (prog + 1), target)    # OpenLamp MIDI core: PC n -> preset n+1
+            self._preset('{"ps":%d}' % (prog + 1), chan, target)   # OpenLamp MIDI core: PC n -> preset n+1
             return
         if not (0 <= prog < len(progs)):
             return
@@ -359,30 +455,75 @@ class Bridge:
             cmd = "preset:" + name
         else:
             cmd = "scene:" + name
-        send(cmd, target)
+        self._preset(cmd, chan, target)
 
-    def _beat_emit(self, cmd, target):
-        """Route a beat-pulse brightness send through the per-window batcher (latest value
-        per target wins), or send immediately when batching is disabled (beat_batch_ms=0)."""
+    def _preset(self, cmd, chan, target):
+        if not self.beat.get(chan):                   # it brings its own brightness
+            self.bri_at.pop(chan, None)
+            self.pulsed.discard(chan)
+        self._command(cmd, chan, target, power=True)
+
+    def _beat_emit(self, chan, ratio):
+        """Route a beat pulse (a share of the base brightness) through the per-window batcher
+        (latest value per target wins), or send it immediately when batching is disabled
+        (beat_batch_ms=0)."""
         if not self.cfg.get("beat_batch_ms", 0):
-            send(cmd, target); return
-        key = ",".join(target) if target else "*"      # "*" = all lamps
+            self._pulse(chan, ratio); return
+        with self.beat_lock:                            # coalesce: one send per target per window
+            self.beat_pending[self._pulse_key(chan)] = (chan, ratio)
+
+    def _pulse_key(self, chan):
+        return ",".join(self._target(chan) or []) or "*"      # "*" = all lamps
+
+    def _pulse(self, chan, ratio):
+        """ratio None: only see whether a channel turned off from here was turned on elsewhere.
+        "tt":0 = no fade: WLED's own one (0.7 s by default) would blur the pulse."""
+        if ratio is None:
+            self._relit(chan); return
+        bri = max(1, round(self._base_bri(chan) * ratio))
+        self.pulsed.add(chan)
+        send('{"bri":%d,"tt":0}' % bri, self._target(chan) or [])
+
+    def _drop_pulse(self, chan):
+        """Forget the pulse waiting for a channel. On return none is being sent either, so
+        whatever the caller sends next has the last word."""
         with self.beat_lock:
-            self.beat_pending[key] = (cmd, target)      # coalesce: one send per target per window
+            self.beat_pending.pop(self._pulse_key(chan), None)
+        with self.pulse_lock:
+            pass
 
     def flush_beat(self):
         """Flush the batched beat pulses — one /json/state per distinct target this window."""
         with self.beat_lock:
-            if not self.beat_pending:
-                return
-            items = list(self.beat_pending.values())
-            self.beat_pending.clear()
-        for cmd, target in items:
-            send(cmd, target)
+            keys = list(self.beat_pending)
+        for key in keys:
+            with self.pulse_lock:                       # see _drop_pulse; the clock never waits for it
+                with self.beat_lock:
+                    pulse = self.beat_pending.pop(key, None)
+                if pulse:
+                    self._pulse(*pulse)
+
+    def on_transport(self, status):
+        """Start and Stop from the sequencer (Continue resumes where Stop left the song)."""
+        self.beat_times = []
+        if status == 0xFA:                             # Start: the next tick is the first beat
+            self.clock_ticks = -1
+        elif status == 0xFC:                           # Stop: no more ticks, so no more pulses
+            if self.last_bpm is not None:              # ends the engine's tempo pulse as well
+                self.last_bpm = None
+                send("animstop", self._target(self.cfg.get("clock_channel", 1)) or [])
+            for c in [c for c, on in self.beat.items() if on]:
+                self._settle(c)
 
     def on_clock(self):
         self.clock_ticks += 1
         pos = self.clock_ticks % 24                    # 24 ticks = 1 beat
+
+        tempo_chan = self.cfg.get("clock_channel", 1) if self.cfg.get("clock_tempo") else None
+        if pos == 0:
+            for chan in list(self.dark):               # turned on from elsewhere since?
+                if self.beat.get(chan) or chan == tempo_chan:
+                    self._beat_emit(chan, None)
 
         # Beat modifier (note 72): pulse each beat-mode channel — accent on the beat,
         # trough between — by modulating the look's brightness. Needs MIDI clock flowing.
@@ -391,24 +532,32 @@ class Bridge:
             width = self.cfg.get("beat_width_ticks", 6)
             ratio = self.cfg.get("beat_base_ratio", 0.25)
             for chan, on in self.beat.items():
-                if not on:
+                if not on or chan in self.dark:
                     continue
-                base = self.bri.get(chan, 255)
                 if pos == 0:                           # downbeat of this beat: accent
-                    self._beat_emit('{"bri":%d}' % base, self._target(chan) or [])
+                    self._beat_emit(chan, 1)
                 elif pos == width:                     # shortly after: trough
-                    self._beat_emit('{"bri":%d}' % max(1, round(base * ratio)), self._target(chan) or [])
+                    self._beat_emit(chan, ratio)
 
-        # Tempo derivation (optional): report BPM once per beat.
-        if self.cfg.get("clock_tempo") and pos == 0:
-            now = time.monotonic()
-            if self.clock_t0 is not None:
-                bpm = round(60.0 / (now - self.clock_t0))
-                if 20 <= bpm <= 300 and bpm != self.last_bpm:
-                    self.last_bpm = bpm
-                    tgt = self._target(self.cfg.get("clock_channel", 1)) or []
-                    send("tempo:%d" % max(20, min(120, bpm)), tgt)
-            self.clock_t0 = now
+        if tempo_chan is not None and pos == 0:
+            self._follow_tempo(tempo_chan)
+
+    def _follow_tempo(self, chan):
+        """Tempo derivation (optional), on each beat and averaged over 4. A new tempo restarts the
+        engine's pulse, so jitter around the same one must not count as new."""
+        now = time.monotonic()
+        if self.beat_times and now - self.beat_times[-1] > 3:         # under 20 BPM: a pause
+            self.beat_times = []
+        self.beat_times = self.beat_times[-4:] + [now]
+        target = self._target(chan)
+        if target is None or chan in self.dark or self.beat.get(chan) or len(self.beat_times) < 5:
+            return                                     # (the beat is a pulse already)
+        bpm = 240.0 / max(1e-6, now - self.beat_times[0])
+        if 20 <= bpm <= 300 and (self.tempo_due or self.last_bpm is None or abs(bpm - self.last_bpm) >= 2):
+            self.last_bpm, self.tempo_due = bpm, False
+            while bpm > 122:                           # the engine's limit is 120 (a steady 120 is
+                bpm /= 2                               # measured a bit above): one beat out of 2 or 4
+            send("tempo:%d" % min(120, round(bpm)), target)
 
     # ----- strip mode: note pitch -> LED position (piano-guide / strip instrument) -----
 
@@ -609,16 +758,22 @@ class Bridge:
             return
         if status == 0xF8:                            # clock -> global tempo
             self.on_clock(); return
+        if status >= 0xF0:                            # other system messages have no channel
+            if status in (0xFA, 0xFB, 0xFC):
+                self.on_transport(status)
+            return
         typ, chan = status & 0xF0, (status & 0x0F) + 1
         target = self._target(chan)
         if target is None:
             return
+        if typ != 0x80 and (not target or chan == self.cfg.get("clock_channel", 1)):
+            self.tempo_due = True                     # any command ends the engine's tempo pulse
         if typ == 0x90:
             self.on_note(msg[1], msg[2], chan, target)
         elif typ == 0xB0:
             self.on_cc(msg[1], msg[2], target, chan)
         elif typ == 0xC0:
-            self.on_program(msg[1], target)
+            self.on_program(msg[1], target, chan)
 
 
 def start_bridge(cfg):
