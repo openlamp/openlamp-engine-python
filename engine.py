@@ -393,6 +393,9 @@ class BaseLamp(threading.Thread):
 class TuyaLamp(BaseLamp):
     """Persistent tinytuya socket + multi-network (one IP per subnet, cf lamp.py).
     Loaded with workarounds — see the AUTOPSY above for the why of each one."""
+    _white = None                              # white mode: its temperature (0-1000), else None
+    _look_pending = False                      # a look was given while off: shown when it lights up
+
     def _probe(self, ip):
         try:
             s = socket.create_connection((ip, 6668), 1.5); s.close(); return True
@@ -437,8 +440,13 @@ class TuyaLamp(BaseLamp):
         dps = st.get("dps", {}) if isinstance(st, dict) else {}
         if not dps:
             return False
-        self.bri = lamp_mod.cur_bri_pct(dps)
         self.is_on = bool(dps.get("20", True))
+        if self._look_pending and not self.is_on:          # a look waits for "on": the lamp has an older one
+            self.dev = d; self.ok = True
+            log(self.name, "connected @", ip, "off, with a look to show"); return True
+        self._look_pending = False
+        self.bri = lamp_mod.cur_bri_pct(dps)
+        self._white = int(dps.get("23") or 0) if dps.get("21") == "white" else None
         # also retrieve the real COLOUR (DP24 = HHHH SSSS VVVV): without it, after a
         # reconnect the rgb tracking fell back to the default -> wrong snapshots
         cd = dps.get("24", "")
@@ -510,6 +518,14 @@ class TuyaLamp(BaseLamp):
                 # the lamp drops our packets without responding (observed on L2 on
                 # 2026-07-03: zero error, zero effect). Empty = failure -> reconnect.
                 raise RuntimeError("empty response (dead session?)")
+            if caps.get("mode") == "white":
+                self._white = caps.get("colourtemp", 500 if self._white is None else self._white)
+            elif "mode" in caps:
+                self._white = None
+            if caps.get("switch"):
+                self._look_pending = False
+            if "switch" in caps or "colour" in caps:
+                self._want_rgb = None          # no longer the colour to verify (it would relight an off lamp)
 
     def _colour(self, r, g, b):
         d = self.dev
@@ -567,6 +583,7 @@ class TuyaLamp(BaseLamp):
                 (got_h, want_h))
             self._dps(switch=True, mode="colour",
                       colour=d.rgb_to_hexvalue(r, g, b, d.dpset["value_hexformat"]))
+            self._want_rgb = want
         else:
             self._want_rgb = None
             raise RuntimeError("colour not applied after resend (rotten session)")
@@ -600,6 +617,18 @@ class TuyaLamp(BaseLamp):
         if "nl" in st:                                     # nightlight = countdown DP26
             nl = st["nl"] or {}
             self._dps(timer=(int(nl.get("dur", 0)) * 60) if nl.get("on") else 0)
+        on = st.get("on")
+        if on == "t":
+            on = not self.is_on
+        if on is False or st.get("bri") == 0:              # as in WLED: bri 0 = off, and an off
+            self._switch(False)                            # lamp keeps the rest for later
+            if st.get("bri"):
+                self.bri = max(1, min(100, round(st["bri"] / 2.55))); self._look_pending = True
+            if "cct" in st:
+                self._white = round(st["cct"] / 255 * 1000); self._look_pending = True
+            elif st.get("col"):
+                self.rgb = tuple(st["col"][:3]); self._white = None; self._look_pending = True
+            return
         if st.get("music"):                                # extension
             self._dps(switch=True, mode="music"); self.is_on = True; return
         if "scene" in st:                                  # extension: named scene
@@ -611,15 +640,14 @@ class TuyaLamp(BaseLamp):
             self._dps(switch=True, mode="scene"); self.is_on = True; return
         if "cct" in st:                                    # white warm<->cool (0-255)
             bri = st.get("bri")
-            pct = round(bri / 2.55) if bri is not None else self.bri
-            self.bri = max(1, min(100, pct))
-            self._dps(switch=True, mode="white", brightness=max(10, self.bri * 10),
-                      colourtemp=max(0, min(1000, round(st["cct"] / 255 * 1000))))
-            self.is_on = True; return
+            self._set_white(round(bri / 2.55) if bri is not None else self.bri,
+                            round(st["cct"] / 255 * 1000)); return
         rgb = tuple(st["col"][:3]) if st.get("col") else None
         bri = st.get("bri")
         pct = max(1, min(100, round(bri / 2.55))) if bri is not None else None
-        if rgb or pct is not None:
+        if pct is not None and not rgb and self._white is not None:
+            self._set_white(pct)                           # brightness alone: still white
+        elif rgb or pct is not None:
             tt = st.get("tt")
             tgt_rgb = rgb or self.rgb
             tgt_pct = pct if pct is not None else self.bri
@@ -630,11 +658,32 @@ class TuyaLamp(BaseLamp):
                 r, g, b = lamp_mod.scale(tgt_rgb, tgt_pct)
                 self._colour(r, g, b)
                 self.rgb = tuple(tgt_rgb)
-        if "on" in st:
-            v = st["on"]
-            if v == "t":
-                v = not self.is_on
-            self._dps(switch=bool(v)); self.is_on = bool(v)
+        elif on is not None:                               # the others switch it on themselves
+            self._switch(bool(on))
+
+    def _switch(self, on):
+        if on and self._look_pending:
+            self._apply(self.snapshot_patch(dict(self.tracked_state(), on=True)))
+        else:
+            self._dps(switch=on); self.is_on = on
+
+    def _set_white(self, pct, temp=None):
+        """White mode at pct %, keeping the temperature when none is given (0-1000)."""
+        self.bri = max(1, min(100, pct))
+        if temp is None and self._look_pending:
+            temp = self._white                             # given while off: the lamp hasn't got it yet
+        caps = {} if temp is None else {"colourtemp": max(0, min(1000, temp))}
+        self._dps(switch=True, mode="white", brightness=max(10, self.bri * 10), **caps)
+        self.is_on = True
+
+    def tracked_state(self):
+        st = super().tracked_state()
+        return st if self._white is None else dict(st, cct=round(self._white * 0.255))
+
+    def snapshot_patch(self, s):
+        if s.get("on", True) and s.get("cct") is not None and "fx" not in s:   # white mode
+            return {"on": True, "cct": s["cct"], "bri": round(s.get("bri", 60) * 2.55)}
+        return super().snapshot_patch(s)
 
     def _status(self):
         # persistent socket + nowait sends = the acks pile up in the buffer.
@@ -663,22 +712,18 @@ class TuyaLamp(BaseLamp):
         if cmd == "restore":                               # replays the pre-blackout state (once)
             if not self.saved:                             # nothing pending -> no-op (was replaying a stale look)
                 return
-            s = self.saved; self.saved = None              # consume it: a stray 2nd restore does nothing
-            if s.get("on", True):
-                self.bri = s.get("bri", self.bri)
-                self.rgb = tuple(s.get("rgb", self.rgb))
-                r, g, b = lamp_mod.scale(self.rgb, self.bri)
-                self._colour(r, g, b)
+            if self.saved.get("on", True):
+                self._apply(self.snapshot_patch(self.saved))
+            self.saved = None                              # only now: a failed send is retried whole
             return
         if cmd in ("solide", "solid"):                     # no WLED effects on Tuya: the engine already
             return                                         # stopped its cycle/flash anim before dispatch
         if cmd == "off":
-            self._dps(switch=False); self.is_on = False; return
+            self._switch(False); return
         if cmd == "on":
-            self._dps(switch=True); self.is_on = True; return
+            self._switch(True); return
         if cmd == "toggle":                                # toggle (idea borrowed from the WLED plugin)
-            self._dps(switch=not self.is_on)
-            self.is_on = not self.is_on; return
+            self._switch(not self.is_on); return
         if cmd.startswith("wled:"):                        # WLED-specific: skips its turn
             return
         if cmd.startswith("set:"):                         # ADVANCED mode: colour + brightness
@@ -689,12 +734,8 @@ class TuyaLamp(BaseLamp):
             r, g, b = lamp_mod.scale(self.rgb, pct)
             self._colour(r, g, b); return
         if cmd.startswith("white:"):                       # white: brightness + temperature
-            _, bri, temp = cmd.split(":")
-            self.bri = max(1, min(100, int(bri)))
-            self._dps(switch=True, mode="white",
-                      brightness=max(10, self.bri * 10),
-                      colourtemp=max(0, min(1000, int(temp) * 10)))
-            self.is_on = True; return
+            _, bri, *temp = cmd.split(":")                 # the temperature may be left out
+            self._set_white(int(bri), int(temp[0]) * 10 if temp else None); return
         if cmd.startswith("scene:"):                       # NAMED scene captured (config)
             name = cmd.split(":", 1)[1]
             data = (self.c.get("scenes") or {}).get(name)
@@ -725,9 +766,9 @@ class TuyaLamp(BaseLamp):
         if pct is None and cmd.startswith("bri:"):
             pct = max(1, min(100, int(cmd.split(":")[1])))
         if pct is not None:                                # brightness: keeps the colour
-            self.bri = pct
-            color = self.state.get("color", "bleu")
-            self.rgb = COLORS.get(color, COLORS["bleu"])
+            if self._white is not None:
+                self._set_white(pct); return
+            self.bri = pct                                 # (this lamp's: others may have another)
             tt = self._next_tt
             if tt:
                 self._next_tt = None
