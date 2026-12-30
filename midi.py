@@ -199,6 +199,7 @@ class WledStateReflector:
         c = self.chan
         on = state.get("on")
         if on is not None and on != self.prev.get("on"):
+            self.fb.note_off(c, 48 if on else 50)        # one of the two pads is lit, not both
             self.fb.note_on(c, 50 if on else 48)         # 50 = on, 48 = off
         bri = state.get("bri")
         if bri is not None and bri != self.prev.get("bri"):
@@ -213,8 +214,37 @@ class WledStateReflector:
             self.prev["col"] = col[:3]
         fx = seg.get("fx")
         if fx is not None and fx != self.prev.get("fx"):
-            self.fb.cc(c, 5, round(fx / max(1, self.fxcount - 1) * 127))
-        self.prev.update({"on": on, "bri": bri, "fx": fx})
+            self.fb.cc(c, 5, min(127, round(fx / max(1, self.fxcount - 1) * 127)))
+        # a message may carry only part of the state: what it omits has not changed
+        self.prev.update((k, v) for k, v in (("on", on), ("bri", bri), ("fx", fx)) if v is not None)
+
+
+def follow_wled(host, on_state, websocket, idle=10):
+    """Pass every state a WLED device pushes on ws://<host>/ws to on_state(state). Returns
+    only by raising, when the link fails; `websocket` is the websocket-client module.
+
+    WLED speaks only when something changes, so silence is normal: after `idle` seconds we
+    ask for the state again, and only a device that leaves THAT unanswered is gone."""
+    ws = websocket.create_connection("ws://%s/ws" % host, timeout=5)
+    try:
+        ws.settimeout(idle)
+        ws.send('{"v":true}')                       # request the full state
+        waiting = True
+        while True:
+            try:
+                data = json.loads(ws.recv())
+            except websocket.WebSocketTimeoutException:
+                if waiting:
+                    raise
+                ws.send('{"v":true}')
+                waiting = True
+                continue
+            waiting = False
+            st = data.get("state", data)            # WLED pushes {"state":..,"info":..}
+            if isinstance(st, dict):
+                on_state(st)
+    finally:
+        ws.close()
 
 
 class Bridge:
@@ -646,18 +676,11 @@ def start_bridge(cfg):
                 import websocket                        # websocket-client
             except Exception:
                 print("  ! feedback_wled needs: pip install websocket-client"); return
-            url = "ws://%s/ws" % fw["host"]
             while True:
                 try:
-                    ws = websocket.create_connection(url, timeout=5)
-                    ws.send('{"v":true}')               # request the full state from WLED
-                    while True:
-                        data = json.loads(ws.recv())
-                        st = data.get("state", data)    # WLED pushes {"state":..,"info":..}
-                        if isinstance(st, dict):
-                            reflector.reflect(st)
+                    follow_wled(fw["host"], reflector.reflect, websocket)
                 except Exception as e:
-                    print("  ! WLED ws (%s) reconnecting: %s" % (url, e)); time.sleep(3)
+                    print("  ! WLED ws (%s) reconnecting: %s" % (fw["host"], e)); time.sleep(3)
         threading.Thread(target=wled_ws_loop, daemon=True).start()
         print("  feedback_wled: subscribing to ws://%s/ws (real-state reflection)" % fw["host"])
 
